@@ -1,0 +1,5 @@
+LIBRARY synchronization.dll
+EXPORTS
+WaitOnAddress
+WakeByAddressSingle
+WakeByAddressAll
