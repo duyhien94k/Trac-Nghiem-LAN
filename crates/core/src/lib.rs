@@ -3,10 +3,14 @@
 //! Security design (vs. the legacy VB.NET version):
 //! - Answers never leave the server: clients receive questions only.
 //! - The room code is a shared secret; it is never sent on the wire.
-//!   Discovery and every TCP frame are authenticated with HMAC-SHA256
-//!   keyed by SHA256("TN2|" + room_code), with per-session keys and
-//!   monotonic counters against replay.
+//!   Discovery uses an HMAC proof; every TCP frame is encrypted and
+//!   authenticated with ChaCha20-Poly1305 (protocol v2), with
+//!   per-session keys, random nonces and monotonic counters against replay.
+//! - Student code is only run inside a Linux bubblewrap sandbox; without
+//!   a sandbox it is refused, never run with the teacher's privileges.
 //! - No file names from the network are ever used as filesystem paths.
+
+#![allow(clippy::items_after_test_module)]
 
 use hmac::{Hmac, Mac};
 use rand::seq::SliceRandom;
@@ -19,15 +23,18 @@ pub const TCP_PORT: u16 = 9410;
 pub const UDP_PORT: u16 = 9411;
 /// 40 MiB: đủ cho file Word/Excel nộp bài tối đa 20 MB mã hóa base64 (~27 MB).
 pub const MAX_FRAME: usize = 40 * 1024 * 1024;
+/// Frame trước xác thực (Hello/Welcome) phải nhỏ: chống cấp phát lớn từ LAN.
+pub const MAX_PREAUTH_FRAME: usize = 16 * 1024;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 // ---------------------------------------------------------------- model
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QuestionKind {
-    Single,   // Phần 1
+    Single,    // Phần 1
     TrueFalse, // Phần 2
-    Short,    // Phần 3
-    Essay,    // Phần 4
+    Short,     // Phần 3
+    Essay,     // Phần 4
 }
 
 /// Cách chấm trả lời ngắn (Phần 3), giáo viên chọn khi soạn đề.
@@ -62,8 +69,15 @@ pub enum EssayKind {
 }
 
 impl EssayKind {
-    pub fn is_code(self) -> bool { matches!(self, EssayKind::Python | EssayKind::Cpp) }
-    pub fn is_file(self) -> bool { matches!(self, EssayKind::WordFile | EssayKind::ExcelFile | EssayKind::PowerPointFile) }
+    pub fn is_code(self) -> bool {
+        matches!(self, EssayKind::Python | EssayKind::Cpp)
+    }
+    pub fn is_file(self) -> bool {
+        matches!(
+            self,
+            EssayKind::WordFile | EssayKind::ExcelFile | EssayKind::PowerPointFile
+        )
+    }
 }
 
 /// Một ca kiểm thử cho câu lập trình: cho `input` qua stdin,
@@ -161,14 +175,103 @@ struct Para {
     underlined: Vec<bool>,
 }
 
+pub const MAX_DOCX_BYTES: usize = 32 * 1024 * 1024;
+const MAX_DOCX_ENTRIES: usize = 2_000;
+const MAX_DOCX_UNCOMPRESSED: u64 = 128 * 1024 * 1024;
+const MAX_DOCUMENT_XML: u64 = 16 * 1024 * 1024;
+
 fn read_docx_paragraphs(bytes: &[u8]) -> Result<Vec<Para>, String> {
+    if bytes.len() > MAX_DOCX_BYTES {
+        return Err("File đề .docx vượt quá 32 MB.".into());
+    }
     let mut zip = zip::ZipArchive::new(io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    if zip.len() > MAX_DOCX_ENTRIES {
+        return Err("File đề .docx có quá nhiều thành phần (nghi zip bomb).".into());
+    }
+    let mut total_uncompressed: u64 = 0;
+    for i in 0..zip.len() {
+        let entry = zip.by_index(i).map_err(|e| e.to_string())?;
+        total_uncompressed = total_uncompressed.saturating_add(entry.size());
+        if total_uncompressed > MAX_DOCX_UNCOMPRESSED {
+            return Err("File đề .docx giải nén quá lớn (nghi zip bomb).".into());
+        }
+        // Tỉ lệ nén cực đoan trên entry lớn là dấu hiệu zip bomb.
+        if entry.size() > 1024 * 1024
+            && entry.compressed_size() > 0
+            && entry.size() / entry.compressed_size().max(1) > 200
+        {
+            return Err("File đề .docx có tỉ lệ nén bất thường (nghi zip bomb).".into());
+        }
+    }
+    let mut entry = zip
+        .by_name("word/document.xml")
+        .map_err(|_| "Không phải file .docx hợp lệ (thiếu word/document.xml)".to_string())?;
+    if entry.size() > MAX_DOCUMENT_XML {
+        return Err("Nội dung đề (document.xml) vượt quá 16 MB.".into());
+    }
     let mut xml = String::new();
-    zip.by_name("word/document.xml")
-        .map_err(|_| "Không phải file .docx hợp lệ (thiếu word/document.xml)".to_string())?
+    entry
+        .by_ref()
+        .take(MAX_DOCUMENT_XML + 1)
         .read_to_string(&mut xml)
         .map_err(|e| e.to_string())?;
+    if xml.len() as u64 > MAX_DOCUMENT_XML {
+        return Err("Nội dung đề (document.xml) vượt quá 16 MB.".into());
+    }
     parse_document_xml(&xml)
+}
+
+/// Kiểm tra file Office nộp bài: đúng đuôi theo loại câu và đúng cấu trúc
+/// gói OOXML (không chỉ đổi tên .exe thành .docx). Trả đuôi chuẩn nếu hợp lệ.
+pub fn validate_office_file(
+    kind: EssayKind,
+    file_name: &str,
+    data: &[u8],
+) -> Result<&'static str, String> {
+    let (want_ext, marker): (&'static str, &str) = match kind {
+        EssayKind::WordFile => ("docx", "word/document.xml"),
+        EssayKind::ExcelFile => ("xlsx", "xl/workbook.xml"),
+        EssayKind::PowerPointFile => ("pptx", "ppt/presentation.xml"),
+        _ => return Err("Loại câu này không nhận file Office.".into()),
+    };
+    let ext = std::path::Path::new(file_name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if ext != want_ext {
+        return Err(format!("Chỉ nhận file .{want_ext} cho câu này."));
+    }
+    if data.len() < 4 || &data[..2] != b"PK" {
+        return Err("File nộp không phải gói Office hợp lệ.".into());
+    }
+    let mut zip = zip::ZipArchive::new(io::Cursor::new(data))
+        .map_err(|_| "File nộp không phải gói Office hợp lệ.".to_string())?;
+    if zip.len() > MAX_DOCX_ENTRIES {
+        return Err("File nộp có quá nhiều thành phần (nghi zip bomb).".into());
+    }
+    let mut total: u64 = 0;
+    let mut has_content_types = false;
+    let mut has_marker = false;
+    for i in 0..zip.len() {
+        let entry = zip.by_index(i).map_err(|e| e.to_string())?;
+        total = total.saturating_add(entry.size());
+        if total > MAX_DOCX_UNCOMPRESSED {
+            return Err("File nộp giải nén quá lớn (nghi zip bomb).".into());
+        }
+        match entry.name() {
+            "[Content_Types].xml" => has_content_types = true,
+            n if n == marker => has_marker = true,
+            _ => {}
+        }
+    }
+    if !has_content_types || !has_marker {
+        return Err(format!("File .{want_ext} thiếu cấu trúc Office chuẩn."));
+    }
+    Ok(want_ext)
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    hex(&Sha256::digest(data))
 }
 
 fn parse_document_xml(xml: &str) -> Result<Vec<Para>, String> {
@@ -183,23 +286,38 @@ fn parse_document_xml(xml: &str) -> Result<Vec<Para>, String> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match e.name().as_ref() {
-                b"w:p" => cur = Some(Para { text: String::new(), underlined: Vec::new() }),
-                b"w:r" => { in_run = true; run_underline = false; }
+                b"w:p" => {
+                    cur = Some(Para {
+                        text: String::new(),
+                        underlined: Vec::new(),
+                    })
+                }
+                b"w:r" => {
+                    in_run = true;
+                    run_underline = false;
+                }
                 b"w:u" if in_run => {
-                    let val = e.attributes().flatten()
+                    let val = e
+                        .attributes()
+                        .flatten()
                         .find(|a| a.key.as_ref() == b"w:val")
                         .map(|a| String::from_utf8_lossy(&a.value).into_owned());
                     run_underline = val.as_deref() != Some("none");
                 }
                 b"w:t" => in_text = true,
                 b"w:tab" => {
-                    if let Some(p) = &mut cur { p.text.push('\t'); p.underlined.push(run_underline); }
+                    if let Some(p) = &mut cur {
+                        p.text.push('\t');
+                        p.underlined.push(run_underline);
+                    }
                 }
                 _ => {}
             },
             Ok(Event::Empty(e)) => {
                 if e.name().as_ref() == b"w:u" && in_run {
-                    let val = e.attributes().flatten()
+                    let val = e
+                        .attributes()
+                        .flatten()
                         .find(|a| a.key.as_ref() == b"w:val")
                         .map(|a| String::from_utf8_lossy(&a.value).into_owned());
                     run_underline = val.as_deref() != Some("none");
@@ -217,7 +335,11 @@ fn parse_document_xml(xml: &str) -> Result<Vec<Para>, String> {
                 }
             }
             Ok(Event::End(e)) => match e.name().as_ref() {
-                b"w:p" => { if let Some(p) = cur.take() { paras.push(p); } }
+                b"w:p" => {
+                    if let Some(p) = cur.take() {
+                        paras.push(p);
+                    }
+                }
                 b"w:r" => in_run = false,
                 b"w:t" => in_text = false,
                 _ => {}
@@ -242,7 +364,9 @@ fn all_numbers(s: &str) -> Vec<f64> {
             cur.push(if ch == ',' { '.' } else { ch });
         } else {
             if cur.chars().any(|c| c.is_ascii_digit()) {
-                if let Ok(v) = cur.trim_matches('.').parse::<f64>() { out.push(v); }
+                if let Ok(v) = cur.trim_matches('.').parse::<f64>() {
+                    out.push(v);
+                }
             }
             cur.clear();
         }
@@ -270,12 +394,19 @@ pub fn parse_exam_docx(bytes: &[u8]) -> Result<Exam, String> {
     let mut cur: Option<Question> = None;
 
     let flush = |cur: &mut Option<Question>, exam: &mut Exam| {
-        if let Some(q) = cur.take() { exam.questions.push(q); }
+        if let Some(q) = cur.take() {
+            exam.questions.push(q);
+        }
     };
 
+    if paras.len() > 20_000 {
+        return Err("Đề có quá nhiều đoạn văn (giới hạn 20.000).".into());
+    }
     for para in &paras {
         let raw = para.text.trim().to_string();
-        if raw.is_empty() { continue; }
+        if raw.is_empty() {
+            continue;
+        }
         let lower = raw.to_lowercase();
 
         if lower.starts_with("[phần]") {
@@ -294,7 +425,8 @@ pub fn parse_exam_docx(bytes: &[u8]) -> Result<Exam, String> {
             part_points = all_numbers(&raw);
             continue;
         }
-        if lower.starts_with("số điểm mỗi câu đúng") || lower.starts_with("số điểm mỗi") {
+        if lower.starts_with("số điểm mỗi câu đúng") || lower.starts_with("số điểm mỗi")
+        {
             points_each = first_number(&raw).unwrap_or(0.0);
             continue;
         }
@@ -320,7 +452,8 @@ pub fn parse_exam_docx(bytes: &[u8]) -> Result<Exam, String> {
                 _ => QuestionKind::Essay,
             };
             if part == 0 {
-                exam.warnings.push(format!("Câu hỏi nằm ngoài [PHẦN]: {}", truncate(&raw, 60)));
+                exam.warnings
+                    .push(format!("Câu hỏi nằm ngoài [PHẦN]: {}", truncate(&raw, 60)));
             }
             cur = Some(Question {
                 id: 0,
@@ -343,21 +476,25 @@ pub fn parse_exam_docx(bytes: &[u8]) -> Result<Exam, String> {
             // Chú thích máy đọc được do export_docx ghi; parser cũ chỉ coi
             // là dòng nội dung, không phá cấu trúc đề.
             if lower.starts_with("[chế độ]") {
-                let v = lower["[chế độ]".len()..].trim();
+                let v = lower.strip_prefix("[chế độ]").unwrap_or("").trim();
                 q.short_mode = if v.starts_with("nghiêm") || v.starts_with("strict") {
                     ShortMode::Strict
-                } else { ShortMode::Flexible };
+                } else {
+                    ShortMode::Flexible
+                };
                 continue;
             }
             if lower.starts_with("[ngôn ngữ]") {
-                let v = lower["[ngôn ngữ]".len()..].trim();
+                let v = lower.strip_prefix("[ngôn ngữ]").unwrap_or("").trim();
                 q.essay_kind = match v {
                     v if v.starts_with("python") => EssayKind::Python,
                     v if v.starts_with("c++") || v.starts_with("cpp") => EssayKind::Cpp,
                     v if v.starts_with("html") => EssayKind::Html,
                     v if v.starts_with("word") => EssayKind::WordFile,
                     v if v.starts_with("excel") => EssayKind::ExcelFile,
-                    v if v.starts_with("powerpoint") || v.starts_with("ppt") => EssayKind::PowerPointFile,
+                    v if v.starts_with("powerpoint") || v.starts_with("ppt") => {
+                        EssayKind::PowerPointFile
+                    }
                     _ => EssayKind::Text,
                 };
                 continue;
@@ -390,18 +527,27 @@ pub fn parse_exam_docx(bytes: &[u8]) -> Result<Exam, String> {
                                 q.correct = vec![letter.to_uppercase().to_string()];
                             }
                         }
-                        _ => q.correct.push(if underlined { "Đ".into() } else { "S".into() }),
+                        _ => q
+                            .correct
+                            .push(if underlined { "Đ".into() } else { "S".into() }),
                     }
                     continue;
                 }
             }
             // continuation line
-            if !q.text.is_empty() { q.text.push('\n'); }
+            if !q.text.is_empty() {
+                q.text.push('\n');
+            }
             q.text.push_str(&raw);
         }
     }
     flush(&mut cur, &mut exam);
-    for (i, q) in exam.questions.iter_mut().enumerate() { q.id = i + 1; }
+    if exam.questions.len() > 2_000 {
+        return Err("Đề có quá nhiều câu hỏi (giới hạn 2.000).".into());
+    }
+    for (i, q) in exam.questions.iter_mut().enumerate() {
+        q.id = i + 1;
+    }
     if exam.questions.is_empty() {
         return Err("Không tìm thấy câu hỏi nào. Đề phải dùng cú pháp [PHẦN] 1..4, [BÀI], Câu 1., gạch chân đáp án đúng, ĐA: cho trả lời ngắn.".into());
     }
@@ -410,23 +556,38 @@ pub fn parse_exam_docx(bytes: &[u8]) -> Result<Exam, String> {
         match q.kind {
             QuestionKind::Single => {
                 if q.choices.len() != 4 {
-                    exam.warnings.push(format!("Phần 1 câu {}: có {} lựa chọn (cần 4)", q.id, q.choices.len()));
+                    exam.warnings.push(format!(
+                        "Phần 1 câu {}: có {} lựa chọn (cần 4)",
+                        q.id,
+                        q.choices.len()
+                    ));
                 }
                 if q.correct.is_empty() {
-                    exam.warnings.push(format!("Phần 1 câu {}: chưa gạch chân chữ cái đáp án đúng", q.id));
+                    exam.warnings.push(format!(
+                        "Phần 1 câu {}: chưa gạch chân chữ cái đáp án đúng",
+                        q.id
+                    ));
                 }
             }
             QuestionKind::TrueFalse => {
                 if q.choices.len() != 4 {
-                    exam.warnings.push(format!("Phần 2 câu {}: có {} ý (cần 4)", q.id, q.choices.len()));
+                    exam.warnings.push(format!(
+                        "Phần 2 câu {}: có {} ý (cần 4)",
+                        q.id,
+                        q.choices.len()
+                    ));
                 }
                 if q.part_points.is_empty() {
-                    exam.warnings.push(format!("Phần 2 câu {}: thiếu dòng 'Số điểm mỗi ý đúng'", q.id));
+                    exam.warnings.push(format!(
+                        "Phần 2 câu {}: thiếu dòng 'Số điểm mỗi ý đúng'",
+                        q.id
+                    ));
                 }
             }
             QuestionKind::Short => {
                 if q.correct.is_empty() || q.correct[0].is_empty() {
-                    exam.warnings.push(format!("Phần 3 câu {}: thiếu dòng ĐA:", q.id));
+                    exam.warnings
+                        .push(format!("Phần 3 câu {}: thiếu dòng ĐA:", q.id));
                 }
             }
             QuestionKind::Essay => {}
@@ -436,21 +597,29 @@ pub fn parse_exam_docx(bytes: &[u8]) -> Result<Exam, String> {
 }
 
 fn truncate(s: &str, n: usize) -> String {
-    if s.chars().count() <= n { s.to_string() } else { s.chars().take(n).collect::<String>() + "…" }
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        s.chars().take(n).collect::<String>() + "…"
+    }
 }
 
 fn is_question_start(s: &str) -> bool {
     let t = s.trim_start();
-    let Some(rest) = t.strip_prefix("Câu").or_else(|| t.strip_prefix("câu")) else { return false };
+    let Some(rest) = t.strip_prefix("Câu").or_else(|| t.strip_prefix("câu")) else {
+        return false;
+    };
     let rest = rest.trim_start();
     let digits: usize = rest.chars().take_while(|c| c.is_ascii_digit()).count();
-    if digits == 0 { return false; }
+    if digits == 0 {
+        return false;
+    }
     matches!(rest[digits..].chars().next(), Some('.' | ':' | ')' | '-'))
 }
 
 fn strip_question_prefix(s: &str) -> String {
     let t = s.trim_start();
-    if let Some(pos) = t.find(|c| matches!(c, '.' | ':' | ')' | '-')) {
+    if let Some(pos) = t.find(['.', ':', ')', '-']) {
         // only strip if the prefix really is "Câu n"
         let head = &t[..pos];
         if head.to_lowercase().starts_with("câu") {
@@ -464,9 +633,13 @@ fn choice_prefix(s: &str) -> Option<(char, &str)> {
     let t = s.trim_start();
     let mut chars = t.chars();
     let letter = chars.next()?;
-    if !matches!(letter, 'A'..='D' | 'a'..='d') { return None; }
+    if !matches!(letter, 'A'..='D' | 'a'..='d') {
+        return None;
+    }
     let sep = chars.next()?;
-    if !matches!(sep, '.' | ')' | ':') { return None; }
+    if !matches!(sep, '.' | ')' | ':') {
+        return None;
+    }
     Some((letter, &t[letter.len_utf8() + sep.len_utf8()..]))
 }
 
@@ -489,12 +662,20 @@ pub fn make_paper(exam: &Exam, seed: u64) -> (Vec<PublicQuestion>, BTreeMap<usiz
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
     let mut groups: BTreeMap<String, Vec<Question>> = BTreeMap::new();
     for q in &exam.questions {
-        groups.entry(format!("{}::{}", q.part, q.section)).or_default().push(q.clone());
+        groups
+            .entry(format!("{}::{}", q.part, q.section))
+            .or_default()
+            .push(q.clone());
     }
     let mut picked: Vec<Question> = Vec::new();
     for (key, mut qs) in groups {
         qs.shuffle(&mut rng);
-        let n = exam.pick.get(&key).copied().unwrap_or(qs.len()).min(qs.len());
+        let n = exam
+            .pick
+            .get(&key)
+            .copied()
+            .unwrap_or(qs.len())
+            .min(qs.len());
         picked.extend(qs.into_iter().take(n));
     }
     // shuffle within each part, keep parts in order
@@ -517,11 +698,15 @@ pub fn make_paper(exam: &Exam, seed: u64) -> (Vec<PublicQuestion>, BTreeMap<usiz
             q.correct = match q.kind {
                 QuestionKind::Single => {
                     let old_letter = old_correct.first().cloned().unwrap_or_default();
-                    let old_pos = (old_letter.chars().next().unwrap_or('A') as usize) - ('A' as usize);
+                    let old_pos =
+                        (old_letter.chars().next().unwrap_or('A') as usize) - ('A' as usize);
                     let new_pos = idx.iter().position(|&j| j == old_pos).unwrap_or(0);
                     vec![((b'A' + new_pos as u8) as char).to_string()]
                 }
-                _ => idx.iter().map(|&j| old_correct.get(j).cloned().unwrap_or_else(|| "S".into())).collect(),
+                _ => idx
+                    .iter()
+                    .map(|&j| old_correct.get(j).cloned().unwrap_or_else(|| "S".into()))
+                    .collect(),
             };
         }
         public.push(PublicQuestion {
@@ -534,7 +719,9 @@ pub fn make_paper(exam: &Exam, seed: u64) -> (Vec<PublicQuestion>, BTreeMap<usiz
                 q.part_points.last().copied().unwrap_or(0.0)
             } else if q.kind == QuestionKind::Essay && q.essay_points > 0.0 {
                 q.essay_points
-            } else { q.points },
+            } else {
+                q.points
+            },
             essay_kind: q.essay_kind,
         });
         q.id = pid;
@@ -554,30 +741,141 @@ pub fn normalize_short(s: &str) -> String {
         .to_lowercase()
 }
 
-fn round2(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
+fn round2(x: f64) -> f64 {
+    (x * 100.0).round() / 100.0
+}
+
+/// Chuẩn hóa/kiểm tra đáp án học sinh gửi lên trước khi chấm/lưu.
+/// Từ chối câu trùng, câu không thuộc đề, định dạng sai và chuỗi quá dài,
+/// để client sửa đổi không thể cộng điểm nhiều lần hoặc làm phình bộ nhớ.
+pub fn sanitize_answers(
+    key: &BTreeMap<usize, Question>,
+    answers: &[Answer],
+) -> Result<Vec<Answer>, String> {
+    if answers.len() > key.len().max(1) {
+        return Err("Số đáp án vượt quá số câu trong đề.".into());
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(answers.len());
+    for a in answers {
+        let Some(q) = key.get(&a.question_id) else {
+            return Err(format!(
+                "Đáp án cho câu {} không thuộc đề đã phát.",
+                a.question_id
+            ));
+        };
+        if !seen.insert(a.question_id) {
+            return Err(format!("Đáp án câu {} bị gửi trùng.", a.question_id));
+        }
+        let max_values = match q.kind {
+            QuestionKind::TrueFalse => 4,
+            _ => 1,
+        };
+        if a.values.len() > max_values {
+            return Err(format!(
+                "Đáp án câu {} có quá nhiều giá trị.",
+                a.question_id
+            ));
+        }
+        let max_len = match q.kind {
+            QuestionKind::Single | QuestionKind::TrueFalse => 8,
+            QuestionKind::Short => 500,
+            QuestionKind::Essay => 28 * 1024 * 1024,
+        };
+        if a.values.iter().any(|v| v.len() > max_len) {
+            return Err(format!("Đáp án câu {} quá dài.", a.question_id));
+        }
+        match q.kind {
+            QuestionKind::Single => {
+                if let Some(v) = a.values.first() {
+                    let v = v.trim().to_uppercase();
+                    if !v.is_empty() && !matches!(v.as_str(), "A" | "B" | "C" | "D") {
+                        return Err(format!(
+                            "Đáp án câu {} phải là A, B, C hoặc D.",
+                            a.question_id
+                        ));
+                    }
+                }
+            }
+            QuestionKind::TrueFalse => {
+                for v in &a.values {
+                    let v = v.trim().to_uppercase();
+                    if !v.is_empty() && v != "Đ" && v != "S" {
+                        return Err(format!("Đáp án câu {} phải là Đ hoặc S.", a.question_id));
+                    }
+                }
+            }
+            _ => {}
+        }
+        out.push(a.clone());
+    }
+    Ok(out)
+}
+
+/// Hạn nộp phía Server: start + duration + grace; thu bài sớm (collect_at)
+/// rút ngắn hạn thành collect_at + grace. Giáo viên mở lại (reopened)
+/// bỏ qua hạn nhưng vẫn phải đã phát đề.
+pub fn submission_deadline(
+    start_at_unix: u64,
+    duration_secs: u64,
+    grace_secs: u64,
+    collect_at_unix: Option<u64>,
+) -> u64 {
+    let normal = start_at_unix
+        .saturating_add(duration_secs)
+        .saturating_add(grace_secs);
+    match collect_at_unix {
+        Some(c) => normal.min(c.saturating_add(grace_secs)),
+        None => normal,
+    }
+}
 
 pub fn score(key: &BTreeMap<usize, Question>, answers: &[Answer]) -> Score {
     let mut sc = Score::default();
+    let mut seen = std::collections::HashSet::new();
     for a in answers {
-        let Some(q) = key.get(&a.question_id) else { continue };
+        if !seen.insert(a.question_id) {
+            continue;
+        }
+        let Some(q) = key.get(&a.question_id) else {
+            continue;
+        };
         let pts = match q.kind {
             QuestionKind::Single => {
-                let got = a.values.first().map(|s| s.trim().to_uppercase()).unwrap_or_default();
-                if !got.is_empty() && Some(&got) == q.correct.first() { q.points } else { 0.0 }
+                let got = a
+                    .values
+                    .first()
+                    .map(|s| s.trim().to_uppercase())
+                    .unwrap_or_default();
+                if !got.is_empty() && Some(&got) == q.correct.first() {
+                    q.points
+                } else {
+                    0.0
+                }
             }
             QuestionKind::TrueFalse => {
                 let mut n = 0usize;
                 for (i, want) in q.correct.iter().enumerate() {
-                    if a.values.get(i).map(|s| s.trim().to_uppercase()).as_deref() == Some(want.as_str()) {
+                    if a.values.get(i).map(|s| s.trim().to_uppercase()).as_deref()
+                        == Some(want.as_str())
+                    {
                         n += 1;
                     }
                 }
-                if n == 0 { 0.0 } else { q.part_points.get(n - 1).copied().unwrap_or(0.0) }
+                if n == 0 {
+                    0.0
+                } else {
+                    q.part_points.get(n - 1).copied().unwrap_or(0.0)
+                }
             }
             QuestionKind::Short => {
                 let got = a.values.first().cloned().unwrap_or_default();
                 let want = q.correct.first().cloned().unwrap_or_default();
-                if short_answer_matches(q.short_mode, &got, &want) { q.points } else { 0.0 }
+                if short_answer_matches(q.short_mode, &got, &want) {
+                    q.points
+                } else {
+                    0.0
+                }
             }
             QuestionKind::Essay => 0.0,
         };
@@ -598,11 +896,30 @@ pub fn score(key: &BTreeMap<usize, Question>, answers: &[Answer]) -> Score {
 
 // ---------------------------------------------------------------- crypto / protocol
 
+/// Khóa phòng suy bằng PBKDF2-HMAC-SHA256 (50.000 vòng) để việc dò mã
+/// phòng ngắn từ gói tin bắt được tốn kém hơn SHA256 một vòng.
 pub fn room_key(room_code: &str) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"TN2|");
-    h.update(room_code.trim().as_bytes());
-    h.finalize().into()
+    let password = room_code.trim().as_bytes();
+    let salt = b"TN3|room-code";
+    let mut out = [0u8; 32];
+    // PBKDF2 block 1 (đủ 32 byte = đúng một block HMAC-SHA256).
+    let mut msg = salt.to_vec();
+    msg.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = hmac_sha256(password, &msg);
+    out.copy_from_slice(&u);
+    for _ in 1..50_000 {
+        u = hmac_sha256(password, &u);
+        for i in 0..32 {
+            out[i] ^= u[i];
+        }
+    }
+    out
+}
+
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut mac = <Hmac<Sha256>>::new_from_slice(key).expect("hmac key");
+    mac.update(msg);
+    mac.finalize().into_bytes().into()
 }
 
 pub fn hmac_hex(key: &[u8], msg: &[u8]) -> String {
@@ -615,7 +932,11 @@ pub fn verify_hmac(key: &[u8], msg: &[u8], expected_hex: &str) -> bool {
     let got = hmac_hex(key, msg);
     // constant-time-ish compare
     got.len() == expected_hex.len()
-        && got.bytes().zip(expected_hex.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+        && got
+            .bytes()
+            .zip(expected_hex.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
 }
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -630,10 +951,93 @@ pub fn random_hex(n: usize) -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnswerKeyItem {
+    pub question_id: usize,
+    pub part: u8,
+    pub correct: Vec<String>,
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn base64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        out.push(B64[(b[0] >> 2) as usize] as char);
+        out.push(B64[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            B64[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64[(b[2] & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    fn val(c: u8) -> Result<u32, String> {
+        match c {
+            b'A'..=b'Z' => Ok((c - b'A') as u32),
+            b'a'..=b'z' => Ok((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Ok((c - b'0' + 52) as u32),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("Dữ liệu base64 không hợp lệ.".into()),
+        }
+    }
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return Err("Dữ liệu base64 không hợp lệ.".into());
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks(4) {
+        let pad = chunk.iter().filter(|&&c| c == b'=').count();
+        if pad > 2 {
+            return Err("Dữ liệu base64 không hợp lệ.".into());
+        }
+        let mut n: u32 = 0;
+        for (i, &c) in chunk.iter().enumerate() {
+            let v = if c == b'=' { 0 } else { val(c)? };
+            n |= v << (18 - 6 * i);
+        }
+        out.push((n >> 16) as u8);
+        if pad < 2 {
+            out.push((n >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(n as u8);
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMsg {
-    Hello { stt: String, name: String, class: String },
-    Submit { answers: Vec<Answer> },
+    Hello {
+        stt: String,
+        name: String,
+        class: String,
+    },
+    Submit {
+        #[serde(default)]
+        submission_id: String,
+        answers: Vec<Answer>,
+    },
+    /// Xin xem đáp án: Server chỉ trả sau khi giáo viên kết thúc buổi thi
+    /// và mật khẩu khớp [MẬT KHẨU] trong đề.
+    RequestAnswers {
+        password: String,
+    },
     Ping,
     /// ACK sau khi client dọn file tạm theo lệnh CleanTemp của server:
     /// `removed` là số file đã xóa trong thư mục dữ liệu của chính app.
@@ -651,11 +1055,26 @@ pub enum ClientMsg {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
-    Welcome { session: String },
-    Exam { questions: Vec<PublicQuestion>, duration_secs: u64, start_at_unix: u64 },
+    Welcome {
+        session: String,
+    },
+    Exam {
+        questions: Vec<PublicQuestion>,
+        duration_secs: u64,
+        start_at_unix: u64,
+    },
     CollectNow,
-    Result { score: Score },
-    Error { message: String },
+    Result {
+        score: Score,
+    },
+    Answers {
+        items: Vec<AnswerKeyItem>,
+    },
+    /// Giáo viên mở lại bài cho học sinh này nộp lại.
+    Reopened,
+    Error {
+        message: String,
+    },
     Pong,
     /// Lệnh dọn file rác trên máy học sinh: client chỉ xóa autosave.json
     /// và *.tmp trong thư mục dữ liệu của chính app, rồi ACK bằng
@@ -667,25 +1086,71 @@ pub enum ServerMsg {
     Unknown,
 }
 
-/// One authenticated frame: JSON payload + HMAC(session_key, counter||payload).
+/// One encrypted+authenticated frame (protocol v2): ChaCha20-Poly1305
+/// over the JSON payload, random 12-byte nonce prepended to the
+/// ciphertext, counter bound as associated data. `payload` on the wire
+/// is base64(nonce || ciphertext) — never plaintext. `mac` is kept for
+/// struct compatibility and left empty (AEAD tag is inside ciphertext).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Frame {
+    #[serde(default)]
+    pub v: u32,
     pub counter: u64,
     pub payload: String,
+    #[serde(default)]
     pub mac: String,
 }
 
 pub fn seal(key: &[u8], counter: u64, payload: &str) -> Frame {
-    let mut msg = counter.to_be_bytes().to_vec();
-    msg.extend_from_slice(payload.as_bytes());
-    Frame { counter, payload: payload.to_string(), mac: hmac_hex(key, &msg) }
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    use rand::RngCore;
+    let cipher = chacha20poly1305::ChaCha20Poly1305::new_from_slice(&key[..32.min(key.len())])
+        .expect("32-byte key");
+    let mut nonce = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut nonce);
+    let aad = counter.to_be_bytes();
+    let ct = cipher
+        .encrypt(
+            chacha20poly1305::Nonce::from_slice(&nonce),
+            Payload {
+                msg: payload.as_bytes(),
+                aad: &aad,
+            },
+        )
+        .expect("encrypt frame");
+    let mut blob = nonce.to_vec();
+    blob.extend_from_slice(&ct);
+    Frame {
+        v: PROTOCOL_VERSION,
+        counter,
+        payload: base64_encode(&blob),
+        mac: String::new(),
+    }
 }
 
 pub fn open(key: &[u8], frame: &Frame, last_counter: u64) -> Option<String> {
-    if frame.counter <= last_counter { return None; } // replay
-    let mut msg = frame.counter.to_be_bytes().to_vec();
-    msg.extend_from_slice(frame.payload.as_bytes());
-    if verify_hmac(key, &msg, &frame.mac) { Some(frame.payload.clone()) } else { None }
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    if frame.v != PROTOCOL_VERSION {
+        return None;
+    }
+    if frame.counter <= last_counter {
+        return None;
+    } // replay
+    let blob = base64_decode(&frame.payload).ok()?;
+    if blob.len() <= 12 + 16 {
+        return None;
+    }
+    let (nonce, ct) = blob.split_at(12);
+    let cipher =
+        chacha20poly1305::ChaCha20Poly1305::new_from_slice(&key[..32.min(key.len())]).ok()?;
+    let aad = frame.counter.to_be_bytes();
+    let pt = cipher
+        .decrypt(
+            chacha20poly1305::Nonce::from_slice(nonce),
+            Payload { msg: ct, aad: &aad },
+        )
+        .ok()?;
+    String::from_utf8(pt).ok()
 }
 
 pub fn write_frame<W: Write>(w: &mut W, frame: &Frame) -> io::Result<()> {
@@ -696,11 +1161,18 @@ pub fn write_frame<W: Write>(w: &mut W, frame: &Frame) -> io::Result<()> {
 }
 
 pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Frame> {
+    read_frame_limited(r, MAX_FRAME)
+}
+
+pub fn read_frame_limited<R: Read>(r: &mut R, max_len: usize) -> io::Result<Frame> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
     let n = u32::from_be_bytes(len) as usize;
-    if n == 0 || n > MAX_FRAME {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too large"));
+    if n == 0 || n > max_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "frame too large",
+        ));
     }
     let mut data = vec![0u8; n];
     r.read_exact(&mut data)?;
@@ -743,28 +1215,90 @@ pub fn session_key(room_key: &[u8; 32], session: &str) -> [u8; 32] {
 mod tests {
     use super::*;
 
+    fn sample_exam() -> Exam {
+        let q = |id: usize,
+                 part: u8,
+                 kind: QuestionKind,
+                 text: &str,
+                 choices: Vec<&str>,
+                 correct: Vec<&str>| Question {
+            id,
+            part,
+            section: "Bài 1".into(),
+            kind,
+            text: text.into(),
+            choices: choices.into_iter().map(|c| c.into()).collect(),
+            correct: correct.into_iter().map(|c| c.into()).collect(),
+            points: 0.25,
+            part_points: vec![0.1, 0.25, 0.5, 1.0],
+            short_mode: ShortMode::default(),
+            essay_kind: EssayKind::default(),
+            tests: Vec::new(),
+            essay_points: 0.0,
+        };
+        Exam {
+            questions: vec![
+                q(
+                    1,
+                    1,
+                    QuestionKind::Single,
+                    "1 + 1 bằng mấy?",
+                    vec!["1", "2", "3", "4"],
+                    vec!["B"],
+                ),
+                q(
+                    2,
+                    2,
+                    QuestionKind::TrueFalse,
+                    "Xét tính đúng sai.",
+                    vec!["Ý a", "Ý b", "Ý c", "Ý d"],
+                    vec!["Đ", "S", "Đ", "S"],
+                ),
+                q(3, 3, QuestionKind::Short, "Tính 6 × 7.", vec![], vec!["42"]),
+                q(
+                    4,
+                    3,
+                    QuestionKind::Short,
+                    "Thủ đô Việt Nam?",
+                    vec![],
+                    vec!["Hà Nội"],
+                ),
+                q(
+                    5,
+                    4,
+                    QuestionKind::Essay,
+                    "Trình bày thuật toán sắp xếp.",
+                    vec![],
+                    vec![],
+                ),
+            ],
+            answer_password: "12034".into(),
+            pick: BTreeMap::new(),
+            warnings: Vec::new(),
+        }
+    }
+
     fn sample_docx() -> Vec<u8> {
-        // Reuse the template generated during analysis if present; otherwise
-        // build a minimal docx in-memory.
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tracnghiemlan-analysis/De-mau-dung-cu-phap.docx");
-        if let Ok(b) = std::fs::read(path) { return b; }
-        Vec::new()
+        // Fixture sinh ngay trong test bằng export_docx theo cú pháp cũ,
+        // không phụ thuộc file đề mẫu ngoài repo.
+        export_docx(&sample_exam()).expect("export sample")
     }
 
     #[test]
     fn parse_sample() {
         let bytes = sample_docx();
-        if bytes.is_empty() { return; }
         let exam = parse_exam_docx(&bytes).expect("parse");
         assert_eq!(exam.questions.len(), 5);
         assert_eq!(exam.answer_password, "12034");
         let (public, key) = make_paper(&exam, 42);
         assert_eq!(public.len(), 5);
-        // answer everything correctly using the key
-        let answers: Vec<Answer> = key.values().map(|q| Answer {
-            question_id: q.id,
-            values: q.correct.clone(),
-        }).collect();
+        let answers: Vec<Answer> = key
+            .values()
+            .map(|q| Answer {
+                question_id: q.id,
+                values: q.correct.clone(),
+            })
+            .collect();
         let sc = score(&key, &answers);
         assert!(sc.total > 0.0, "score {sc:?}");
     }
@@ -772,9 +1306,12 @@ mod tests {
     #[test]
     fn export_roundtrip() {
         let bytes = sample_docx();
-        if bytes.is_empty() { return; }
         let exam = parse_exam_docx(&bytes).expect("parse");
-        assert!(validate_exam(&exam).is_empty(), "{:?}", validate_exam(&exam));
+        assert!(
+            validate_exam(&exam).is_empty(),
+            "{:?}",
+            validate_exam(&exam)
+        );
         let exported = export_docx(&exam).expect("export");
         let again = parse_exam_docx(&exported).expect("reparse");
         assert_eq!(again.questions.len(), exam.questions.len());
@@ -783,6 +1320,63 @@ mod tests {
             assert_eq!(a.correct, b.correct, "câu {}", a.id);
             assert_eq!(a.choices.len(), b.choices.len());
         }
+    }
+
+    #[test]
+    fn duplicate_answers_do_not_double_score() {
+        let exam = sample_exam();
+        let (_public, key) = make_paper(&exam, 7);
+        let one: Vec<Answer> = key
+            .values()
+            .map(|q| Answer {
+                question_id: q.id,
+                values: q.correct.clone(),
+            })
+            .collect();
+        let mut many = one.clone();
+        for _ in 0..9 {
+            many.extend(one.iter().cloned());
+        }
+        assert_eq!(score(&key, &one).total, score(&key, &many).total);
+        assert!(sanitize_answers(&key, &many).is_err());
+        let unknown = vec![Answer {
+            question_id: 9999,
+            values: vec!["A".into()],
+        }];
+        assert!(sanitize_answers(&key, &unknown).is_err());
+        assert!(sanitize_answers(&key, &one).is_ok());
+    }
+
+    #[test]
+    fn office_file_validation_rejects_fakes() {
+        let docx = sample_docx();
+        assert_eq!(
+            validate_office_file(EssayKind::WordFile, "bai.docx", &docx).unwrap(),
+            "docx"
+        );
+        assert!(validate_office_file(EssayKind::WordFile, "bai.exe", &docx).is_err());
+        assert!(validate_office_file(EssayKind::WordFile, "bai.docx", b"MZ fake exe").is_err());
+        assert!(validate_office_file(EssayKind::ExcelFile, "bai.xlsx", &docx).is_err());
+        assert!(validate_office_file(EssayKind::WordFile, "../../bai.docx", &docx).is_ok());
+    }
+
+    #[test]
+    fn submission_deadline_rules() {
+        assert_eq!(submission_deadline(1000, 2700, 60, None), 3760);
+        assert_eq!(submission_deadline(1000, 2700, 60, Some(2000)), 2060);
+        assert_eq!(submission_deadline(1000, 2700, 60, Some(9999)), 3760);
+    }
+
+    #[test]
+    fn frame_is_encrypted_not_plaintext() {
+        let key = room_key("PhongTH");
+        let f = seal(&key, 1, "{\"type\":\"hello\",\"name\":\"Nguyen Van An\"}");
+        assert!(!f.payload.contains("Nguyen"));
+        assert!(!f.payload.contains("hello"));
+        assert_eq!(
+            open(&key, &f, 0).unwrap(),
+            "{\"type\":\"hello\",\"name\":\"Nguyen Van An\"}"
+        );
     }
 
     #[test]
@@ -838,10 +1432,19 @@ mod tests {
 
     fn q_short(mode: ShortMode, want: &str) -> Question {
         Question {
-            id: 1, part: 3, section: String::new(), kind: QuestionKind::Short,
-            text: "x".into(), choices: vec![], correct: vec![want.into()],
-            points: 0.5, part_points: vec![], short_mode: mode,
-            essay_kind: EssayKind::Text, tests: vec![], essay_points: 0.0,
+            id: 1,
+            part: 3,
+            section: String::new(),
+            kind: QuestionKind::Short,
+            text: "x".into(),
+            choices: vec![],
+            correct: vec![want.into()],
+            points: 0.5,
+            part_points: vec![],
+            short_mode: mode,
+            essay_kind: EssayKind::Text,
+            tests: vec![],
+            essay_points: 0.0,
         }
     }
 
@@ -850,30 +1453,73 @@ mod tests {
         // Strict: cách cũ, 42.0 != 42, một đáp án duy nhất
         assert!(short_answer_matches(ShortMode::Strict, " 1,5 ", "1.5"));
         assert!(!short_answer_matches(ShortMode::Strict, "42.0", "42"));
-        assert!(!short_answer_matches(ShortMode::Strict, "went", "goes | went"));
+        assert!(!short_answer_matches(
+            ShortMode::Strict,
+            "went",
+            "goes | went"
+        ));
         // Flexible: dung sai số, nhiều đáp án, hoa thường, dấu câu cuối
         assert!(short_answer_matches(ShortMode::Flexible, "42.0", "42"));
         assert!(short_answer_matches(ShortMode::Flexible, "42,00", "42"));
-        assert!(short_answer_matches(ShortMode::Flexible, "Went.", "goes | went"));
-        assert!(short_answer_matches(ShortMode::Flexible, "tong  =  15.0", "Tong = 15"));
+        assert!(short_answer_matches(
+            ShortMode::Flexible,
+            "Went.",
+            "goes | went"
+        ));
+        assert!(short_answer_matches(
+            ShortMode::Flexible,
+            "tong  =  15.0",
+            "Tong = 15"
+        ));
         assert!(!short_answer_matches(ShortMode::Flexible, "43", "42"));
         assert!(!short_answer_matches(ShortMode::Flexible, "", "42"));
         // score() tôn trọng chế độ
         let mut key = BTreeMap::new();
         key.insert(1, q_short(ShortMode::Flexible, "goes | went"));
-        let sc = score(&key, &[Answer { question_id: 1, values: vec!["WENT".into()] }]);
+        let sc = score(
+            &key,
+            &[Answer {
+                question_id: 1,
+                values: vec!["WENT".into()],
+            }],
+        );
         assert_eq!(sc.part3, 0.5);
     }
 
     #[test]
     fn run_tests_python() {
-        if find_program(&["python3", "python"]).is_none() { return; }
+        if !sandbox_available() || find_program(&["python3"]).is_none() {
+            // Không sandbox thì phải từ chối chạy, không chạy trực tiếp.
+            let mut q = q_short(ShortMode::Flexible, "");
+            q.part = 4;
+            q.kind = QuestionKind::Essay;
+            q.essay_kind = EssayKind::Python;
+            q.tests = vec![TestCase {
+                input: "".into(),
+                expected: "1".into(),
+            }];
+            let r = run_tests(
+                &q,
+                "print(1)
+",
+            );
+            assert!(r.iter().all(|t| !t.passed));
+            return;
+        }
         let mut q = q_short(ShortMode::Flexible, "");
-        q.part = 4; q.kind = QuestionKind::Essay;
-        q.essay_kind = EssayKind::Python; q.essay_points = 2.0;
+        q.part = 4;
+        q.kind = QuestionKind::Essay;
+        q.essay_kind = EssayKind::Python;
+        q.essay_points = 2.0;
         q.tests = vec![
-            TestCase { input: "3 4\n".into(), expected: "7".into() },
-            TestCase { input: "10 20\n".into(), expected: "30".into() },
+            TestCase {
+                input: "3 4\n".into(),
+                expected: "7".into(),
+            },
+            TestCase {
+                input: "10 20\n".into(),
+                expected: "30".into(),
+            },
         ];
         let ok = run_tests(&q, "a,b=map(int,input().split())\nprint(a+b)\n");
         assert!(ok.iter().all(|r| r.passed), "{ok:?}");
@@ -884,10 +1530,44 @@ mod tests {
         // sai cú pháp: error chỉ chỗ sai
         let syntax = run_tests(&q, "if True print(1)\n");
         assert!(syntax.iter().all(|r| !r.passed));
-        assert!(syntax[0].error.as_deref().unwrap_or("").contains("SyntaxError"), "{syntax:?}");
+        assert!(
+            syntax[0]
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("SyntaxError"),
+            "{syntax:?}"
+        );
         // loại không phải mã: không chạy test
         q.essay_kind = EssayKind::WordFile;
         assert!(run_tests(&q, "x").is_empty());
+    }
+
+    #[test]
+    fn sandbox_blocks_host_access_and_network() {
+        if !sandbox_available() || find_program(&["python3"]).is_none() {
+            return;
+        }
+        let mut q = q_short(ShortMode::Flexible, "");
+        q.part = 4;
+        q.kind = QuestionKind::Essay;
+        q.essay_kind = EssayKind::Python;
+        q.essay_points = 1.0;
+        q.tests = vec![TestCase {
+            input: "".into(),
+            expected: "BLOCKED".into(),
+        }];
+        // Đọc file hệ thống ngoài sandbox + kết nối mạng đều phải thất bại.
+        let code = "import socket\n\
+            ok = True\n\
+            try:\n    open('/etc/passwd').read()\n    ok = False\nexcept Exception:\n    pass\n\
+            try:\n    socket.create_connection(('1.1.1.1', 80), timeout=2)\n    ok = False\nexcept Exception:\n    pass\n\
+            print('BLOCKED' if ok else 'LEAKED')\n";
+        let r = run_tests(&q, code);
+        assert!(r.iter().all(|t| t.passed), "{r:?}");
+        // Vòng lặp vô hạn bị timeout, không treo test suite.
+        let r = run_tests(&q, "while True:\n    pass\n");
+        assert!(r.iter().all(|t| !t.passed));
     }
 
     #[test]
@@ -895,12 +1575,23 @@ mod tests {
         let mut short = q_short(ShortMode::Strict, "42");
         short.section = "Bài 1".into();
         let mut essay = q_short(ShortMode::Flexible, "");
-        essay.id = 2; essay.part = 4; essay.kind = QuestionKind::Essay;
-        essay.section = "Bài 1".into(); essay.text = "Viết chương trình tính tổng".into();
-        essay.essay_kind = EssayKind::Python; essay.essay_points = 2.0;
-        essay.tests = vec![TestCase { input: "3 4".into(), expected: "7".into() }];
-        let exam = Exam { questions: vec![short, essay], answer_password: String::new(),
-                          pick: BTreeMap::new(), warnings: vec![] };
+        essay.id = 2;
+        essay.part = 4;
+        essay.kind = QuestionKind::Essay;
+        essay.section = "Bài 1".into();
+        essay.text = "Viết chương trình tính tổng".into();
+        essay.essay_kind = EssayKind::Python;
+        essay.essay_points = 2.0;
+        essay.tests = vec![TestCase {
+            input: "3 4".into(),
+            expected: "7".into(),
+        }];
+        let exam = Exam {
+            questions: vec![short, essay],
+            answer_password: String::new(),
+            pick: BTreeMap::new(),
+            warnings: vec![],
+        };
         let bytes = export_docx(&exam).expect("export");
         let again = parse_exam_docx(&bytes).expect("reparse");
         assert_eq!(again.questions[0].short_mode, ShortMode::Strict);
@@ -939,7 +1630,10 @@ pub fn validate_exam(exam: &Exam) -> Vec<String> {
         match q.kind {
             QuestionKind::Single => {
                 if q.choices.len() != 4 {
-                    errs.push(format!("{label}: cần đúng 4 lựa chọn A-D, hiện có {}.", q.choices.len()));
+                    errs.push(format!(
+                        "{label}: cần đúng 4 lựa chọn A-D, hiện có {}.",
+                        q.choices.len()
+                    ));
                 }
                 if q.choices.iter().any(|c| c.trim().is_empty()) {
                     errs.push(format!("{label}: có lựa chọn trống."));
@@ -954,7 +1648,10 @@ pub fn validate_exam(exam: &Exam) -> Vec<String> {
             }
             QuestionKind::TrueFalse => {
                 if q.choices.len() != 4 {
-                    errs.push(format!("{label}: cần đúng 4 ý a-d, hiện có {}.", q.choices.len()));
+                    errs.push(format!(
+                        "{label}: cần đúng 4 ý a-d, hiện có {}.",
+                        q.choices.len()
+                    ));
                 }
                 if q.correct.len() != 4 || q.correct.iter().any(|c| c != "Đ" && c != "S") {
                     errs.push(format!("{label}: chưa đánh dấu Đúng/Sai đủ 4 ý."));
@@ -964,7 +1661,11 @@ pub fn validate_exam(exam: &Exam) -> Vec<String> {
                 }
             }
             QuestionKind::Short => {
-                if q.correct.first().map(|s| s.trim().is_empty()).unwrap_or(true) {
+                if q.correct
+                    .first()
+                    .map(|s| s.trim().is_empty())
+                    .unwrap_or(true)
+                {
                     errs.push(format!("{label}: chưa nhập đáp án trả lời ngắn (ĐA:)."));
                 }
                 if q.points <= 0.0 {
@@ -975,17 +1676,24 @@ pub fn validate_exam(exam: &Exam) -> Vec<String> {
         }
     }
     for (key, n) in &exam.pick {
-        let available = exam.questions.iter()
-            .filter(|q| format!("{}::{}", q.part, q.section) == *key).count();
+        let available = exam
+            .questions
+            .iter()
+            .filter(|q| format!("{}::{}", q.part, q.section) == *key)
+            .count();
         if *n > available {
-            errs.push(format!("Bài '{key}': chọn {n} câu nhưng chỉ có {available} câu."));
+            errs.push(format!(
+                "Bài '{key}': chọn {n} câu nhưng chỉ có {available} câu."
+            ));
         }
     }
     errs
 }
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
         .replace('"', "&quot;")
 }
 
@@ -999,7 +1707,10 @@ fn para_xml(text: &str, underline_first: bool) -> String {
             xml_escape(&first.to_string()), xml_escape(&rest)
         )
     } else {
-        format!("<w:p><w:r><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>", xml_escape(text))
+        format!(
+            "<w:p><w:r><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
+            xml_escape(text)
+        )
     }
 }
 
@@ -1022,18 +1733,31 @@ pub fn export_docx(exam: &Exam) -> Result<Vec<u8>, String> {
             match q.kind {
                 QuestionKind::TrueFalse => {
                     let pts: Vec<String> = q.part_points.iter().map(|p| fmt_num(*p)).collect();
-                    body.push_str(&para_xml(&format!("Số điểm mỗi ý đúng: {}", pts.join(" ")), false));
+                    body.push_str(&para_xml(
+                        &format!("Số điểm mỗi ý đúng: {}", pts.join(" ")),
+                        false,
+                    ));
                 }
                 QuestionKind::Essay => {}
                 _ => body.push_str(&para_xml(
-                    &format!("Số điểm mỗi câu đúng: {}", fmt_num(q.points)), false)),
+                    &format!("Số điểm mỗi câu đúng: {}", fmt_num(q.points)),
+                    false,
+                )),
             }
         }
         if q.section != cur_section {
             cur_section = q.section.clone();
             let key = format!("{}::{}", q.part, q.section);
-            let suffix = exam.pick.get(&key).map(|n| format!(": {n} câu")).unwrap_or_default();
-            let name = if cur_section.is_empty() { "Bài 1".to_string() } else { cur_section.clone() };
+            let suffix = exam
+                .pick
+                .get(&key)
+                .map(|n| format!(": {n} câu"))
+                .unwrap_or_default();
+            let name = if cur_section.is_empty() {
+                "Bài 1".to_string()
+            } else {
+                cur_section.clone()
+            };
             // section may already end with ": N câu" from import; avoid duplicating
             let line = if name.to_lowercase().contains("câu") && suffix.is_empty() {
                 format!("[BÀI] {name}")
@@ -1069,18 +1793,27 @@ pub fn export_docx(exam: &Exam) -> Result<Vec<u8>, String> {
             }
             if q.essay_points > 0.0 {
                 body.push_str(&para_xml(
-                    &format!("[ĐIỂM TỰ LUẬN] {}", fmt_num(q.essay_points)), false));
+                    &format!("[ĐIỂM TỰ LUẬN] {}", fmt_num(q.essay_points)),
+                    false,
+                ));
             }
             for tc in &q.tests {
-                body.push_str(&para_xml(&format!(
-                    "[TEST] {} => {}", escape_test(&tc.input), escape_test(&tc.expected)), false));
+                body.push_str(&para_xml(
+                    &format!(
+                        "[TEST] {} => {}",
+                        escape_test(&tc.input),
+                        escape_test(&tc.expected)
+                    ),
+                    false,
+                ));
             }
         }
         match q.kind {
             QuestionKind::Single => {
                 for (i, choice) in q.choices.iter().enumerate() {
                     let letter = (b'A' + i as u8) as char;
-                    let correct = q.correct.first().map(|s| s.as_str()) == Some(&letter.to_string());
+                    let correct =
+                        q.correct.first().map(|s| s.as_str()) == Some(&letter.to_string());
                     body.push_str(&para_xml(&format!("{letter}. {choice}"), correct));
                 }
             }
@@ -1099,7 +1832,10 @@ pub fn export_docx(exam: &Exam) -> Result<Vec<u8>, String> {
         }
     }
     if !exam.answer_password.is_empty() {
-        body.push_str(&para_xml(&format!("[MẬT KHẨU] {}", exam.answer_password), false));
+        body.push_str(&para_xml(
+            &format!("[MẬT KHẨU] {}", exam.answer_password),
+            false,
+        ));
     }
     let document = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>{body}</w:body></w:document>"
@@ -1125,18 +1861,31 @@ pub fn export_docx(exam: &Exam) -> Result<Vec<u8>, String> {
 }
 
 fn fmt_num(v: f64) -> String {
-    if v.fract() == 0.0 { format!("{}", v as i64) } else { format!("{v}") }
+    if v.fract() == 0.0 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    }
 }
 
 // ---------------------------------------------------------------- short flexible
 
 fn parse_number_token(s: &str) -> Option<f64> {
     let t = s.trim().trim_end_matches(['.', ',', ';', ':', '!', '?']);
-    if t.is_empty() || !t.chars().any(|c| c.is_ascii_digit()) { return None; }
+    if t.is_empty() || !t.chars().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
     // chỉ nhận dạng số thuần: dấu, chữ số, một dấu thập phân phẩy/chấm
     let norm = t.replace(',', ".");
-    if norm.chars().filter(|c| *c == '.').count() > 1 { return None; }
-    if !norm.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+')) { return None; }
+    if norm.chars().filter(|c| *c == '.').count() > 1 {
+        return None;
+    }
+    if !norm
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))
+    {
+        return None;
+    }
     norm.parse::<f64>().ok()
 }
 
@@ -1150,29 +1899,34 @@ fn flexible_tokens(s: &str) -> Vec<String> {
 
 fn flexible_eq(got: &str, want: &str) -> bool {
     // số thuần: dung sai (42 = 42.0 = 42,00)
-    if let (Some(a), Some(b)) = (parse_number_token(got.trim()), parse_number_token(want.trim())) {
+    if let (Some(a), Some(b)) = (
+        parse_number_token(got.trim()),
+        parse_number_token(want.trim()),
+    ) {
         return (a - b).abs() <= 1e-9 * (1.0 + b.abs());
     }
     let gt = flexible_tokens(got);
     let wt = flexible_tokens(want);
-    if gt.len() != wt.len() { return false; }
-    gt.iter().zip(wt.iter()).all(|(g, w)| {
-        match (parse_number_token(g), parse_number_token(w)) {
+    if gt.len() != wt.len() {
+        return false;
+    }
+    gt.iter().zip(wt.iter()).all(
+        |(g, w)| match (parse_number_token(g), parse_number_token(w)) {
             (Some(a), Some(b)) => (a - b).abs() <= 1e-9 * (1.0 + b.abs()),
             _ => g == w,
-        }
-    })
+        },
+    )
 }
 
 /// Đáp án trả lời ngắn có khớp không, theo chế độ giáo viên chọn.
 /// Flexible: `want_spec` có thể khai nhiều phương án cách nhau `|`.
 pub fn short_answer_matches(mode: ShortMode, got: &str, want_spec: &str) -> bool {
-    if got.trim().is_empty() || want_spec.trim().is_empty() { return false; }
+    if got.trim().is_empty() || want_spec.trim().is_empty() {
+        return false;
+    }
     match mode {
         ShortMode::Strict => normalize_short(got) == normalize_short(want_spec),
-        ShortMode::Flexible => want_spec
-            .split('|')
-            .any(|alt| flexible_eq(got, alt.trim())),
+        ShortMode::Flexible => want_spec.split('|').any(|alt| flexible_eq(got, alt.trim())),
     }
 }
 
@@ -1183,7 +1937,9 @@ pub fn output_matches(actual: &str, expected: &str) -> bool {
 }
 
 fn escape_test(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('\n', "\\n").replace('\r', "")
+    s.replace('\\', "\\\\")
+        .replace('\n', "\\n")
+        .replace('\r', "")
 }
 fn unescape_test(s: &str) -> String {
     let mut out = String::new();
@@ -1192,7 +1948,10 @@ fn unescape_test(s: &str) -> String {
         if c == '\\' {
             match chars.next() {
                 Some('n') => out.push('\n'),
-                Some(other) => { out.push('\\'); out.push(other); }
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
                 None => out.push('\\'),
             }
         } else {
@@ -1208,26 +1967,54 @@ const TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 const MAX_OUTPUT: usize = 64 * 1024;
 
 fn find_program(candidates: &[&str]) -> Option<String> {
+    // Chỉ tìm file thực thi trong PATH, không chạy thử chương trình lạ.
+    let path_var = std::env::var_os("PATH")?;
     for cand in candidates {
-        let ok = std::process::Command::new(cand)
-            .arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if ok { return Some(cand.to_string()); }
+        if cand.contains('/') {
+            if std::path::Path::new(cand).is_file() {
+                return Some(cand.to_string());
+            }
+            continue;
+        }
+        for dir in std::env::split_paths(&path_var) {
+            let full = dir.join(cand);
+            if full.is_file() {
+                return Some(full.to_string_lossy().into_owned());
+            }
+        }
     }
     None
 }
 
+/// Sandbox có sẵn không: Linux + bubblewrap. Không có thì từ chối chạy
+/// code học sinh thay vì chạy với quyền giáo viên.
+pub fn sandbox_available() -> bool {
+    cfg!(target_os = "linux") && find_program(&["bwrap"]).is_some()
+}
+
 fn shorten_error(stderr: &str, dir: &std::path::Path) -> String {
-    let cleaned = stderr.replace(&dir.to_string_lossy().to_string(), "");
-    let lines: Vec<&str> = cleaned.lines().map(|l| l.trim_end()).filter(|l| !l.trim().is_empty()).collect();
-    let tail = if lines.len() > 6 { &lines[lines.len() - 6..] } else { &lines[..] };
+    let cleaned = stderr
+        .replace(&dir.to_string_lossy().to_string(), "")
+        .replace("/work/", "");
+    let lines: Vec<&str> = cleaned
+        .lines()
+        .map(|l| l.trim_end())
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let tail = if lines.len() > 6 {
+        &lines[lines.len() - 6..]
+    } else {
+        &lines[..]
+    };
     let mut s = tail.join("\n");
-    if s.chars().count() > 800 { s = s.chars().take(800).collect::<String>() + "…"; }
-    if s.is_empty() { "Chương trình kết thúc bất thường.".to_string() } else { s }
+    if s.chars().count() > 800 {
+        s = s.chars().take(800).collect::<String>() + "…";
+    }
+    if s.is_empty() {
+        "Chương trình kết thúc bất thường.".to_string()
+    } else {
+        s
+    }
 }
 
 struct RunOutcome {
@@ -1237,30 +2024,107 @@ struct RunOutcome {
     success: bool,
 }
 
-fn run_once(program: &str, args: &[&str], dir: &std::path::Path, stdin_data: &str,
-            timeout: std::time::Duration) -> RunOutcome {
+/// Chạy một lệnh BÊN TRONG bubblewrap: namespace riêng (không mạng),
+/// hệ thống chỉ đọc, chỉ thư mục bài làm ghi được tại /work, môi trường
+/// sạch, giới hạn CPU/RAM/file/process bằng prlimit nếu có.
+/// `argv` là đường dẫn trong sandbox, ví dụ ["/usr/bin/python3", "/work/bai_lam.py"].
+fn run_sandboxed(
+    argv: &[String],
+    dir: &std::path::Path,
+    stdin_data: &str,
+    timeout: std::time::Duration,
+    cpu_secs: u64,
+    mem_mb: u64,
+) -> RunOutcome {
     use std::process::{Command, Stdio};
-    let mut child = match Command::new(program)
-        .args(args)
-        .current_dir(dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => return RunOutcome {
+    let Some(bwrap) = find_program(&["bwrap"]) else {
+        return RunOutcome {
             stdout: String::new(),
-            stderr: format!("Không chạy được {program}: {e}"),
             timed_out: false,
             success: false,
-        },
+            stderr: "Chưa có sandbox (bubblewrap) trên máy này; không chạy code học sinh.".into(),
+        };
+    };
+    let mut cmd = Command::new(&bwrap);
+    cmd.args([
+        "--die-with-parent",
+        "--new-session",
+        "--unshare-all",
+        "--clearenv",
+        "--setenv",
+        "PATH",
+        "/usr/bin:/bin",
+        "--setenv",
+        "HOME",
+        "/tmp",
+        "--setenv",
+        "TMPDIR",
+        "/tmp",
+        "--setenv",
+        "LANG",
+        "C.UTF-8",
+        "--setenv",
+        "PYTHONDONTWRITEBYTECODE",
+        "1",
+        "--tmpfs",
+        "/tmp",
+        "--dev",
+        "/dev",
+    ]);
+    for sys in [
+        "/usr",
+        "/lib",
+        "/lib64",
+        "/bin",
+        "/sbin",
+        "/etc/alternatives",
+    ] {
+        if std::path::Path::new(sys).exists() {
+            cmd.args(["--ro-bind", sys, sys]);
+        }
+    }
+    // ld.so.cache để chương trình biên dịch tìm thư viện động.
+    if std::path::Path::new("/etc/ld.so.cache").exists() {
+        cmd.args(["--ro-bind", "/etc/ld.so.cache", "/etc/ld.so.cache"]);
+    }
+    cmd.arg("--bind").arg(dir).arg("/work");
+    cmd.args(["--chdir", "/work", "--"]);
+    if let Some(prlimit) = find_program(&["prlimit"]) {
+        // prlimit nằm trong /usr/bin nên dùng được trong sandbox.
+        let _ = prlimit;
+        cmd.args([
+            "/usr/bin/prlimit",
+            &format!("--cpu={cpu_secs}"),
+            &format!("--as={}", mem_mb * 1024 * 1024),
+            "--fsize=67108864",
+            "--nproc=128",
+            "--nofile=128",
+            "--",
+        ]);
+    }
+    cmd.args(argv);
+    cmd.env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return RunOutcome {
+                stdout: String::new(),
+                timed_out: false,
+                success: false,
+                stderr: format!("Không khởi động được sandbox: {e}"),
+            }
+        }
     };
     if let Some(mut stdin) = child.stdin.take() {
         let data = stdin_data.to_string();
-        std::thread::spawn(move || { let _ = stdin.write_all(data.as_bytes()); });
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(data.as_bytes());
+        });
     }
-    let read_capped = |pipe: Option<std::process::ChildStdout>| {
+    fn read_capped<T: Read + Send + 'static>(pipe: Option<T>) -> std::thread::JoinHandle<String> {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             if let Some(mut p) = pipe {
@@ -1278,32 +2142,16 @@ fn run_once(program: &str, args: &[&str], dir: &std::path::Path, stdin_data: &st
             }
             String::from_utf8_lossy(&buf).into_owned()
         })
-    };
+    }
     let out_thread = read_capped(child.stdout.take());
-    let err_pipe = child.stderr.take();
-    let err_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut p) = err_pipe {
-            let mut chunk = [0u8; 8192];
-            loop {
-                match p.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if buf.len() < MAX_OUTPUT {
-                            buf.extend_from_slice(&chunk[..n.min(MAX_OUTPUT - buf.len())]);
-                        }
-                    }
-                }
-            }
-        }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
+    let err_thread = read_capped(child.stderr.take());
     let start = std::time::Instant::now();
     let (success, timed_out) = loop {
         match child.try_wait() {
             Ok(Some(status)) => break (status.success(), false),
             Ok(None) => {
                 if start.elapsed() > timeout {
+                    // Giết bubblewrap: PID namespace sụp, mọi tiến trình con chết theo.
                     let _ = child.kill();
                     let _ = child.wait();
                     break (false, true);
@@ -1321,25 +2169,64 @@ fn run_once(program: &str, args: &[&str], dir: &std::path::Path, stdin_data: &st
     }
 }
 
-/// Chạy bộ test của câu lập trình (Python/C++) trong thư mục tạm.
-/// Không shell, stdin truyền trực tiếp, timeout 3 giây/test, output giới hạn.
-/// Loại tự luận khác (văn bản/HTML/file) trả Vec rỗng.
-/// Lỗi cú pháp/biên dịch: mọi test đều failed kèm `error` chỉ chỗ sai.
+/// Giới hạn số bài chạy test đồng thời trên máy giáo viên.
+struct RunGate;
+static RUNNING: (std::sync::Mutex<usize>, std::sync::Condvar) =
+    (std::sync::Mutex::new(0), std::sync::Condvar::new());
+const MAX_CONCURRENT_RUNS: usize = 2;
+impl RunGate {
+    fn acquire() -> Self {
+        let (lock, cvar) = &RUNNING;
+        let mut n = lock.lock().unwrap();
+        while *n >= MAX_CONCURRENT_RUNS {
+            n = cvar.wait(n).unwrap();
+        }
+        *n += 1;
+        RunGate
+    }
+}
+impl Drop for RunGate {
+    fn drop(&mut self) {
+        let (lock, cvar) = &RUNNING;
+        *lock.lock().unwrap() -= 1;
+        cvar.notify_one();
+    }
+}
+
+/// Chạy bộ test của câu lập trình (Python/C++) trong sandbox bubblewrap.
+/// Không có sandbox (Windows/macOS hoặc Linux thiếu bubblewrap) thì mọi
+/// test đều failed kèm lý do — tuyệt đối không chạy trực tiếp.
+/// Timeout 3 giây/test, output giới hạn, tối đa 2 bài chạy đồng thời.
 pub fn run_tests(question: &Question, code: &str) -> Vec<TestResult> {
     if !question.essay_kind.is_code() || question.tests.is_empty() {
         return Vec::new();
     }
     let fail_all = |msg: String| -> Vec<TestResult> {
-        question.tests.iter().map(|tc| TestResult {
-            passed: false,
-            input: tc.input.clone(),
-            expected: tc.expected.clone(),
-            actual: String::new(),
-            error: Some(msg.clone()),
-        }).collect()
+        question
+            .tests
+            .iter()
+            .map(|tc| TestResult {
+                passed: false,
+                input: tc.input.clone(),
+                expected: tc.expected.clone(),
+                actual: String::new(),
+                error: Some(msg.clone()),
+            })
+            .collect()
     };
-    let dir = std::env::temp_dir().join(format!(
-        "tn-test-{}-{}", std::process::id(), random_hex(6)));
+    if code.len() > 256 * 1024 {
+        return fail_all("Bài làm code vượt quá 256 KB.".into());
+    }
+    if !sandbox_available() {
+        return fail_all(
+            "Chưa có sandbox an toàn trên máy giáo viên (cần Linux + bubblewrap); \
+             bài chưa được chạy tự động, giáo viên tự xem và cho điểm."
+                .into(),
+        );
+    }
+    let _gate = RunGate::acquire();
+    let dir =
+        std::env::temp_dir().join(format!("tn-test-{}-{}", std::process::id(), random_hex(6)));
     if std::fs::create_dir_all(&dir).is_err() {
         return fail_all("Không tạo được thư mục tạm để chạy bài.".into());
     }
@@ -1354,79 +2241,99 @@ fn run_tests_in(
     dir: &std::path::Path,
     fail_all: &dyn Fn(String) -> Vec<TestResult>,
 ) -> Vec<TestResult> {
-    let (program, args): (String, Vec<String>) = match question.essay_kind {
+    let argv: Vec<String> = match question.essay_kind {
         EssayKind::Python => {
-            let Some(py) = find_program(&["python3", "python"]) else {
-                return fail_all("Máy giáo viên chưa cài Python (python3/python).".into());
-            };
-            let file = dir.join("bai_lam.py");
-            if std::fs::write(&file, code).is_err() {
+            if find_program(&["python3"]).is_none() {
+                return fail_all("Máy giáo viên chưa cài Python (python3).".into());
+            }
+            if std::fs::write(dir.join("bai_lam.py"), code).is_err() {
                 return fail_all("Không ghi được file bài làm tạm.".into());
             }
-            (py, vec![file.to_string_lossy().into_owned()])
+            vec!["/usr/bin/python3".into(), "/work/bai_lam.py".into()]
         }
         EssayKind::Cpp => {
-            let Some(cxx) = find_program(&["g++", "c++"]) else {
+            if find_program(&["g++", "c++"]).is_none() {
                 return fail_all("Máy giáo viên chưa cài trình biên dịch C++ (g++).".into());
-            };
-            let src = dir.join("bai_lam.cpp");
-            let exe = dir.join(if cfg!(windows) { "bai_lam.exe" } else { "bai_lam" });
-            if std::fs::write(&src, code).is_err() {
+            }
+            if std::fs::write(dir.join("bai_lam.cpp"), code).is_err() {
                 return fail_all("Không ghi được file bài làm tạm.".into());
             }
-            let compile = run_once(&cxx, &[
-                "-std=c++17", "-O2",
-                src.to_string_lossy().as_ref(),
-                "-o", exe.to_string_lossy().as_ref(),
-            ], dir, "", std::time::Duration::from_secs(15));
+            let compile = run_sandboxed(
+                &[
+                    "/usr/bin/g++".into(),
+                    "-std=c++17".into(),
+                    "-O2".into(),
+                    "/work/bai_lam.cpp".into(),
+                    "-o".into(),
+                    "/work/bai_lam".into(),
+                ],
+                dir,
+                "",
+                std::time::Duration::from_secs(15),
+                15,
+                1024,
+            );
             if compile.timed_out {
                 return fail_all("Biên dịch quá lâu (quá 15 giây).".into());
             }
             if !compile.success {
-                return fail_all(format!("Lỗi biên dịch:\n{}", shorten_error(&compile.stderr, dir)));
+                return fail_all(format!(
+                    "Lỗi biên dịch:\n{}",
+                    shorten_error(&compile.stderr, dir)
+                ));
             }
-            (exe.to_string_lossy().into_owned(), Vec::new())
+            vec!["/work/bai_lam".into()]
         }
         _ => return Vec::new(),
     };
-    let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    question.tests.iter().map(|tc| {
-        let run = run_once(&program, &arg_refs, dir, &tc.input, TEST_TIMEOUT);
-        if run.timed_out {
-            return TestResult {
-                passed: false,
+    question
+        .tests
+        .iter()
+        .map(|tc| {
+            let run = run_sandboxed(&argv, dir, &tc.input, TEST_TIMEOUT, 3, 512);
+            if run.timed_out {
+                return TestResult {
+                    passed: false,
+                    input: tc.input.clone(),
+                    expected: tc.expected.clone(),
+                    actual: run.stdout.trim().to_string(),
+                    error: Some("Chạy quá 3 giây (có thể vòng lặp vô hạn).".into()),
+                };
+            }
+            if !run.success {
+                return TestResult {
+                    passed: false,
+                    input: tc.input.clone(),
+                    expected: tc.expected.clone(),
+                    actual: run.stdout.trim().to_string(),
+                    error: Some(shorten_error(&run.stderr, dir)),
+                };
+            }
+            let passed = output_matches(&run.stdout, &tc.expected);
+            TestResult {
+                passed,
                 input: tc.input.clone(),
                 expected: tc.expected.clone(),
                 actual: run.stdout.trim().to_string(),
-                error: Some("Chạy quá 3 giây (có thể vòng lặp vô hạn).".into()),
-            };
-        }
-        if !run.success {
-            return TestResult {
-                passed: false,
-                input: tc.input.clone(),
-                expected: tc.expected.clone(),
-                actual: run.stdout.trim().to_string(),
-                error: Some(shorten_error(&run.stderr, dir)),
-            };
-        }
-        let passed = output_matches(&run.stdout, &tc.expected);
-        TestResult {
-            passed,
-            input: tc.input.clone(),
-            expected: tc.expected.clone(),
-            actual: run.stdout.trim().to_string(),
-            error: if passed { None } else {
-                Some(format!("Kết quả chưa khớp. Mong đợi: {:?}, bài làm in ra: {:?}",
-                    tc.expected.trim(), run.stdout.trim()))
-            },
-        }
-    }).collect()
+                error: if passed {
+                    None
+                } else {
+                    Some(format!(
+                        "Kết quả chưa khớp. Mong đợi: {:?}, bài làm in ra: {:?}",
+                        tc.expected.trim(),
+                        run.stdout.trim()
+                    ))
+                },
+            }
+        })
+        .collect()
 }
 
 /// Điểm tự luận lập trình theo tỉ lệ test qua, trên `essay_points`.
 pub fn essay_test_score(question: &Question, results: &[TestResult]) -> f64 {
-    if results.is_empty() || question.essay_points <= 0.0 { return 0.0; }
+    if results.is_empty() || question.essay_points <= 0.0 {
+        return 0.0;
+    }
     let passed = results.iter().filter(|r| r.passed).count() as f64;
     round2(question.essay_points * passed / results.len() as f64)
 }

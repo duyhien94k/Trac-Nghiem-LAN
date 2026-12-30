@@ -1,8 +1,10 @@
 # Dự định & gợi ý sắp làm — TracnghiemLAN 2
 
-Cập nhật: 26/12/2026. Trạng thái: bản test đã chạy thử trên Windows thật
-(luồng cơ bản thông: học sinh vào phòng, gửi đề tự khóa phòng, nộp bài,
-tự luận Chờ chấm). Chưa thử cả phòng máy.
+Cập nhật: 30/12/2026. Trạng thái: đã sửa P0/P1 trên branch
+`fix/p0-p1-hardening` (giao thức v2 mã hóa, sandbox bubblewrap, khóa
+nộp bài/hạn nộp, kiểm tra file nộp, thư mục dữ liệu + migration, CI).
+Định hướng Linux-first vì chuyển dịch mã nguồn mở; Windows tương thích
+chuyển tiếp. Chưa thử cả phòng máy thật.
 
 ## Đã làm (bản test hiện tại)
 - Ngân hàng đề: chọn thư mục, quét cây thư mục, menu sổ từng cấp
@@ -19,14 +21,13 @@ tự luận Chờ chấm). Chưa thử cả phòng máy.
   giáo viên tự cho điểm (điểm tỉ lệ test chỉ là gợi ý tham khảo).
 
 ## Dự định gần (ưu tiên)
-1. Thử nghiệm phòng máy thật: 2 máy → 1 phòng → triển khai đồng loạt;
-   ghi lại lỗi mạng/Firewall/thời gian nộp bài đồng loạt.
-2. Đưa giao diện bản test vào bản chính sau khi test ổn.
-3. Bộ cài hoàn chỉnh: biên dịch Inno Setup, tự tạo rule Firewall,
-   shortcut, gỡ cài đặt sạch; đóng gói Linux (.deb/AppImage).
-4. Xem đáp án sau nộp bằng mật khẩu (Server chỉ trả đáp án khi đã nộp
-   và đúng mật khẩu) — hiện mật khẩu đã lưu trong đề, luồng chưa hoàn chỉnh.
-5. Ảnh/công thức trong đề .docx: trích và hiển thị ảnh ở máy học sinh.
+1. Thử nghiệm phòng máy thật: 2 máy → 10 máy → 30–40 máy; ghi lại lỗi
+   mạng/Firewall/thời gian nộp bài đồng loạt.
+2. Chốt bản phân phối Linux mục tiêu, giấy phép dự án và cách
+   cài/cập nhật đồng loạt (đang để sau).
+3. Bộ cài hoàn chỉnh: đóng gói Linux (.deb/AppImage) ưu tiên; Inno Setup
+   Windows giữ cho chuyển tiếp; rule Firewall, gỡ cài đặt sạch.
+4. Ảnh/công thức trong đề .docx: trích và hiển thị ảnh ở máy học sinh.
 
 ## Gợi ý tính năng (chờ báo cáo + phê duyệt mới làm)
 - Tự cho điểm tự luận theo tỉ lệ test qua (hiện chỉ điểm gợi ý).

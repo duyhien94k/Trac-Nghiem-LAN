@@ -5,7 +5,8 @@
 //! TN-Client — học sinh làm bài trắc nghiệm trong mạng LAN.
 //!
 //! Thiết kế lại an toàn (so với bản VB.NET cũ):
-//! - Mã phòng không bao giờ gửi qua mạng; chỉ gửi bằng chứng HMAC.
+//! - Mã phòng không bao giờ gửi qua mạng; giao thức v2 mã hóa
+//!   ChaCha20-Poly1305, discovery chỉ gửi bằng chứng HMAC.
 //! - Đáp án đúng không nằm trên máy học sinh; Server chấm điểm.
 //! - Có ACK qua kết nối TCP, ping giữ kết nối, autosave đáp án xuống đĩa
 //!   để khôi phục sau crash/mất điện, nộp lại được khi mất mạng.
@@ -23,9 +24,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tn_core::{
-    discover_proof, discover_reply_proof, open, random_hex, read_frame, room_key, seal,
-    session_key, write_frame, Answer, ClientMsg, Discover, DiscoverReply, PublicQuestion,
-    EssayKind, QuestionKind, Score, ServerMsg, TCP_PORT, UDP_PORT,
+    discover_proof, discover_reply_proof, open, random_hex, read_frame, read_frame_limited,
+    room_key, seal, session_key, write_frame, Answer, AnswerKeyItem, ClientMsg, Discover,
+    DiscoverReply, EssayKind, PublicQuestion, QuestionKind, Score, ServerMsg, MAX_PREAUTH_FRAME,
+    TCP_PORT, UDP_PORT,
 };
 
 // ------------------------------------------------------------ kênh GUI <-> mạng
@@ -39,16 +41,24 @@ struct ConnectParams {
 
 enum GuiCmd {
     Connect(ConnectParams),
-    Submit(Vec<Answer>),
+    Submit {
+        submission_id: String,
+        answers: Vec<Answer>,
+    },
+    RequestAnswers(String),
     /// ACK đã dọn file tạm (removed = số file đã xóa) để thread mạng gửi
     /// ClientMsg::Cleaned với counter/HMAC đúng thứ tự như mọi frame khác.
-    Cleaned { removed: usize },
+    Cleaned {
+        removed: usize,
+    },
     Disconnect,
 }
 
 enum NetEvent {
     Status(String),
-    Connected { session: String },
+    Connected {
+        session: String,
+    },
     Exam {
         questions: Vec<PublicQuestion>,
         duration_secs: u64,
@@ -58,6 +68,8 @@ enum NetEvent {
     /// Giáo viên ra lệnh dọn file rác (autosave.json + *.tmp của app).
     CleanTemp,
     Result(Score),
+    Answers(Vec<AnswerKeyItem>),
+    Reopened,
     ServerError(String),
     Disconnected(String),
 }
@@ -81,7 +93,8 @@ fn data_dir() -> std::path::PathBuf {
     } else {
         std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share"))
     };
-    base.unwrap_or_else(std::env::temp_dir).join("TracnghiemLAN")
+    base.unwrap_or_else(std::env::temp_dir)
+        .join("TracnghiemLAN")
 }
 
 fn autosave_path() -> std::path::PathBuf {
@@ -98,7 +111,9 @@ fn save_autosave(save: &Autosave) {
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
-    let Ok(data) = serde_json::to_vec(save) else { return };
+    let Ok(data) = serde_json::to_vec(save) else {
+        return;
+    };
     let tmp = dir.join("autosave.json.tmp");
     if std::fs::write(&tmp, data).is_ok() {
         let _ = std::fs::rename(&tmp, autosave_path());
@@ -123,16 +138,18 @@ fn clean_temp_files_in(dir: &std::path::Path) -> usize {
     for entry in entries.flatten() {
         // Chỉ file thường trực tiếp trong dir: thư mục con (kể cả tên
         // *.tmp) và symlink đều bị bỏ qua, không bao giờ xóa đệ quy.
-        let Ok(file_type) = entry.file_type() else { continue };
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
         if !file_type.is_file() {
             continue;
         }
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if name == "autosave.json" || name.ends_with(".tmp") {
-            if std::fs::remove_file(entry.path()).is_ok() {
-                removed += 1;
-            }
+        if (name == "autosave.json" || name.ends_with(".tmp"))
+            && std::fs::remove_file(entry.path()).is_ok()
+        {
+            removed += 1;
         }
     }
     removed
@@ -164,11 +181,23 @@ fn base64_encode(data: &[u8]) -> String {
     const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         out.push(T[(b[0] >> 2) as usize] as char);
         out.push(T[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
-        out.push(if chunk.len() > 1 { T[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { T[(b[2] & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            T[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[(b[2] & 63) as usize] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -204,7 +233,10 @@ fn essay_kind_label(kind: EssayKind) -> &'static str {
 }
 
 fn char_to_byte(text: &str, char_idx: usize) -> usize {
-    text.char_indices().nth(char_idx).map(|(b, _)| b).unwrap_or(text.len())
+    text.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(text.len())
 }
 
 fn byte_to_char(text: &str, byte_idx: usize) -> usize {
@@ -274,7 +306,10 @@ fn apply_format(ui: &egui::Ui, id: egui::Id, text: &mut String, action: FormatAc
             let line_end = if end > start && text[..end].ends_with('\n') {
                 end - 1
             } else {
-                text[end..].find('\n').map(|p| end + p).unwrap_or(text.len())
+                text[end..]
+                    .find('\n')
+                    .map(|p| end + p)
+                    .unwrap_or(text.len())
             };
             let block = text[line_start..line_end].to_string();
             let lines: Vec<&str> = block.split('\n').collect();
@@ -314,10 +349,12 @@ fn apply_format(ui: &egui::Ui, id: egui::Id, text: &mut String, action: FormatAc
         }
     };
 
-    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-        egui::text::CCursor::new(new_cursor_start),
-        egui::text::CCursor::new(new_cursor_end),
-    )));
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(new_cursor_start),
+            egui::text::CCursor::new(new_cursor_end),
+        )));
     state.store(ui.ctx(), id);
     ui.memory_mut(|m| m.request_focus(id));
     true
@@ -349,11 +386,41 @@ fn expand_icon_button(ui: &mut egui::Ui, tooltip: &str) -> bool {
     let col = if resp.hovered() { INDIGO } else { TEXT };
     let s = egui::Stroke::new(1.8_f32, col);
     let pt = ui.painter();
-    pt.line_segment([egui::pos2(c.x - 5.0, c.y + 5.0), egui::pos2(c.x + 5.0, c.y - 5.0)], s);
-    pt.line_segment([egui::pos2(c.x + 0.5, c.y - 5.0), egui::pos2(c.x + 5.0, c.y - 5.0)], s);
-    pt.line_segment([egui::pos2(c.x + 5.0, c.y - 0.5), egui::pos2(c.x + 5.0, c.y - 5.0)], s);
-    pt.line_segment([egui::pos2(c.x - 5.0, c.y + 0.5), egui::pos2(c.x - 5.0, c.y + 5.0)], s);
-    pt.line_segment([egui::pos2(c.x - 0.5, c.y + 5.0), egui::pos2(c.x - 5.0, c.y + 5.0)], s);
+    pt.line_segment(
+        [
+            egui::pos2(c.x - 5.0, c.y + 5.0),
+            egui::pos2(c.x + 5.0, c.y - 5.0),
+        ],
+        s,
+    );
+    pt.line_segment(
+        [
+            egui::pos2(c.x + 0.5, c.y - 5.0),
+            egui::pos2(c.x + 5.0, c.y - 5.0),
+        ],
+        s,
+    );
+    pt.line_segment(
+        [
+            egui::pos2(c.x + 5.0, c.y - 0.5),
+            egui::pos2(c.x + 5.0, c.y - 5.0),
+        ],
+        s,
+    );
+    pt.line_segment(
+        [
+            egui::pos2(c.x - 5.0, c.y + 0.5),
+            egui::pos2(c.x - 5.0, c.y + 5.0),
+        ],
+        s,
+    );
+    pt.line_segment(
+        [
+            egui::pos2(c.x - 0.5, c.y + 5.0),
+            egui::pos2(c.x - 5.0, c.y + 5.0),
+        ],
+        s,
+    );
     resp.on_hover_text(tooltip).clicked()
 }
 
@@ -372,7 +439,12 @@ fn header_row(
         egui::vec2(width, 28.0),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
-            ui.label(egui::RichText::new(label).size(12.5).strong().color(label_color));
+            ui.label(
+                egui::RichText::new(label)
+                    .size(12.5)
+                    .strong()
+                    .color(label_color),
+            );
             if let Some(tooltip) = expand_tooltip {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     clicked = expand_icon_button(ui, tooltip);
@@ -391,16 +463,25 @@ fn height_drag_handle(ui: &mut egui::Ui, qid: usize, height: &mut f32, min_h: f3
     ui.spacing_mut().item_spacing.y = 2.0;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 14.0), egui::Sense::hover());
     ui.spacing_mut().item_spacing = old_spacing;
-    let resp = ui.interact(rect, egui::Id::new(("height-drag", qid)), egui::Sense::drag());
+    let resp = ui.interact(
+        rect,
+        egui::Id::new(("height-drag", qid)),
+        egui::Sense::drag(),
+    );
     if resp.dragged() {
         *height = (*height + resp.drag_delta().y).clamp(min_h, max_h);
     }
     if resp.hovered() || resp.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
-    let col = if resp.hovered() || resp.dragged() { INDIGO } else { BORDER };
+    let col = if resp.hovered() || resp.dragged() {
+        INDIGO
+    } else {
+        BORDER
+    };
     let pill = egui::Rect::from_center_size(rect.center(), egui::vec2(52.0, 5.0));
-    ui.painter().rect_filled(pill, egui::Rounding::same(2.5), col);
+    ui.painter()
+        .rect_filled(pill, egui::Rounding::same(2.5), col);
     resp.on_hover_text("Kéo lên/xuống để giãn chiều cao ô bài làm");
 }
 
@@ -466,7 +547,8 @@ fn essay_text_editor(
                 if toolbar_button(ui, "I  Nghiêng", "In nghiêng vùng chọn (*văn bản*)") {
                     changed |= apply_format(ui, id, text, FormatAction::Italic);
                 }
-                if toolbar_button(ui, "U  Gạch chân", "Gạch chân vùng chọn (__văn bản__)") {
+                if toolbar_button(ui, "U  Gạch chân", "Gạch chân vùng chọn (__văn bản__)")
+                {
                     changed |= apply_format(ui, id, text, FormatAction::Underline);
                 }
                 if toolbar_button(ui, "•  Danh sách", "Danh sách gạch đầu dòng") {
@@ -583,27 +665,124 @@ fn is_keyword(kind: EssayKind, word: &str) -> bool {
     match kind {
         EssayKind::Python => matches!(
             word,
-            "False" | "None" | "True" | "and" | "as" | "assert" | "async" | "await"
-                | "break" | "class" | "continue" | "def" | "del" | "elif" | "else"
-                | "except" | "finally" | "for" | "from" | "global" | "if" | "import"
-                | "in" | "is" | "lambda" | "nonlocal" | "not" | "or" | "pass"
-                | "raise" | "return" | "try" | "while" | "with" | "yield" | "print"
-                | "input" | "len" | "range" | "int" | "float" | "str" | "list"
-                | "dict" | "set" | "tuple" | "bool"
+            "False"
+                | "None"
+                | "True"
+                | "and"
+                | "as"
+                | "assert"
+                | "async"
+                | "await"
+                | "break"
+                | "class"
+                | "continue"
+                | "def"
+                | "del"
+                | "elif"
+                | "else"
+                | "except"
+                | "finally"
+                | "for"
+                | "from"
+                | "global"
+                | "if"
+                | "import"
+                | "in"
+                | "is"
+                | "lambda"
+                | "nonlocal"
+                | "not"
+                | "or"
+                | "pass"
+                | "raise"
+                | "return"
+                | "try"
+                | "while"
+                | "with"
+                | "yield"
+                | "print"
+                | "input"
+                | "len"
+                | "range"
+                | "int"
+                | "float"
+                | "str"
+                | "list"
+                | "dict"
+                | "set"
+                | "tuple"
+                | "bool"
         ),
         EssayKind::Cpp => matches!(
             word,
-            "alignas" | "alignof" | "and" | "auto" | "bool" | "break" | "case"
-                | "catch" | "char" | "class" | "const" | "constexpr" | "continue"
-                | "default" | "delete" | "do" | "double" | "else" | "enum" | "explicit"
-                | "extern" | "false" | "float" | "for" | "friend" | "goto" | "if"
-                | "inline" | "int" | "long" | "mutable" | "namespace" | "new" | "noexcept"
-                | "nullptr" | "operator" | "private" | "protected" | "public" | "return"
-                | "short" | "signed" | "sizeof" | "static" | "struct" | "switch"
-                | "template" | "this" | "throw" | "true" | "try" | "typedef" | "typename"
-                | "union" | "unsigned" | "using" | "virtual" | "void" | "volatile"
-                | "while" | "include" | "define" | "cout" | "cin" | "endl" | "string"
-                | "vector" | "std"
+            "alignas"
+                | "alignof"
+                | "and"
+                | "auto"
+                | "bool"
+                | "break"
+                | "case"
+                | "catch"
+                | "char"
+                | "class"
+                | "const"
+                | "constexpr"
+                | "continue"
+                | "default"
+                | "delete"
+                | "do"
+                | "double"
+                | "else"
+                | "enum"
+                | "explicit"
+                | "extern"
+                | "false"
+                | "float"
+                | "for"
+                | "friend"
+                | "goto"
+                | "if"
+                | "inline"
+                | "int"
+                | "long"
+                | "mutable"
+                | "namespace"
+                | "new"
+                | "noexcept"
+                | "nullptr"
+                | "operator"
+                | "private"
+                | "protected"
+                | "public"
+                | "return"
+                | "short"
+                | "signed"
+                | "sizeof"
+                | "static"
+                | "struct"
+                | "switch"
+                | "template"
+                | "this"
+                | "throw"
+                | "true"
+                | "try"
+                | "typedef"
+                | "typename"
+                | "union"
+                | "unsigned"
+                | "using"
+                | "virtual"
+                | "void"
+                | "volatile"
+                | "while"
+                | "include"
+                | "define"
+                | "cout"
+                | "cin"
+                | "endl"
+                | "string"
+                | "vector"
+                | "std"
         ),
         _ => false,
     }
@@ -611,11 +790,16 @@ fn is_keyword(kind: EssayKind, word: &str) -> bool {
 
 /// Chia mã thành các đoạn (byte_range, màu, nghiêng) phủ kín toàn bộ văn bản,
 /// không bỏ sót byte nào để con trỏ/chọn chữ không bị lệch.
-fn highlight_sections(kind: EssayKind, text: &str) -> Vec<(std::ops::Range<usize>, egui::Color32, bool)> {
+fn highlight_sections(
+    kind: EssayKind,
+    text: &str,
+) -> Vec<(std::ops::Range<usize>, egui::Color32, bool)> {
     let bytes = text.as_bytes();
     let mut sections: Vec<(std::ops::Range<usize>, egui::Color32, bool)> = Vec::new();
-    let push = |range: std::ops::Range<usize>, color: egui::Color32, italics: bool,
-                    sections: &mut Vec<(std::ops::Range<usize>, egui::Color32, bool)>| {
+    let push = |range: std::ops::Range<usize>,
+                color: egui::Color32,
+                italics: bool,
+                sections: &mut Vec<(std::ops::Range<usize>, egui::Color32, bool)>| {
         if range.is_empty() {
             return;
         }
@@ -635,12 +819,8 @@ fn highlight_sections(kind: EssayKind, text: &str) -> Vec<(std::ops::Range<usize
 
         // Chú thích
         let comment_len = match kind {
-            EssayKind::Python if c == '#' => {
-                Some(rest.find('\n').unwrap_or(rest.len()))
-            }
-            EssayKind::Cpp if rest.starts_with("//") => {
-                Some(rest.find('\n').unwrap_or(rest.len()))
-            }
+            EssayKind::Python if c == '#' => Some(rest.find('\n').unwrap_or(rest.len())),
+            EssayKind::Cpp if rest.starts_with("//") => Some(rest.find('\n').unwrap_or(rest.len())),
             EssayKind::Cpp if rest.starts_with("/*") => {
                 Some(rest[2..].find("*/").map(|p| p + 4).unwrap_or(rest.len()))
             }
@@ -725,13 +905,20 @@ fn highlight_sections(kind: EssayKind, text: &str) -> Vec<(std::ops::Range<usize
                 let ch = rest.as_bytes()[j] as char;
                 if ch.is_ascii_digit() || ch == '_' {
                     j += 1;
-                } else if ch == '.' && !seen_dot
-                    && rest[j + 1..].chars().next().is_some_and(|n| n.is_ascii_digit())
+                } else if ch == '.'
+                    && !seen_dot
+                    && rest[j + 1..]
+                        .chars()
+                        .next()
+                        .is_some_and(|n| n.is_ascii_digit())
                 {
                     seen_dot = true;
                     j += 1;
                 } else if (ch == 'e' || ch == 'E')
-                    && rest[j + 1..].chars().next().is_some_and(|n| n.is_ascii_digit() || n == '+' || n == '-')
+                    && rest[j + 1..]
+                        .chars()
+                        .next()
+                        .is_some_and(|n| n.is_ascii_digit() || n == '+' || n == '-')
                 {
                     j += 1;
                     if matches!(rest.as_bytes().get(j), Some(b'+') | Some(b'-')) {
@@ -928,55 +1115,66 @@ fn code_editor(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
 
-            // Cột số dòng
-            let (gutter_rect, _) =
-                ui.allocate_exact_size(egui::vec2(gutter_width, editor_height), egui::Sense::hover());
-            let painter = ui.painter_at(gutter_rect);
-            painter.rect(
-                gutter_rect,
-                egui::Rounding { nw: 10.0, ne: 0.0, sw: 10.0, se: 0.0 },
-                BG,
-                egui::Stroke::new(1.0_f32, BORDER),
-            );
-            let mut logical_line = 1usize;
-            for (row_idx, row) in pre_galley.rows.iter().enumerate() {
-                let y = gutter_rect.top() + margin.top + row.rect.top();
-                if row_idx == 0 || pre_galley.rows[row_idx - 1].ends_with_newline {
-                    if logical_line == cursor_line && focused {
-                        let hl = egui::Rect::from_min_size(
-                            egui::pos2(gutter_rect.left() + 1.0, y),
-                            egui::vec2(gutter_width - 2.0, row_height),
+                // Cột số dòng
+                let (gutter_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(gutter_width, editor_height),
+                    egui::Sense::hover(),
+                );
+                let painter = ui.painter_at(gutter_rect);
+                painter.rect(
+                    gutter_rect,
+                    egui::Rounding {
+                        nw: 10.0,
+                        ne: 0.0,
+                        sw: 10.0,
+                        se: 0.0,
+                    },
+                    BG,
+                    egui::Stroke::new(1.0_f32, BORDER),
+                );
+                let mut logical_line = 1usize;
+                for (row_idx, row) in pre_galley.rows.iter().enumerate() {
+                    let y = gutter_rect.top() + margin.top + row.rect.top();
+                    if row_idx == 0 || pre_galley.rows[row_idx - 1].ends_with_newline {
+                        if logical_line == cursor_line && focused {
+                            let hl = egui::Rect::from_min_size(
+                                egui::pos2(gutter_rect.left() + 1.0, y),
+                                egui::vec2(gutter_width - 2.0, row_height),
+                            );
+                            painter.rect_filled(hl, egui::Rounding::same(4.0), SELECTED_BG);
+                        }
+                        painter.text(
+                            egui::pos2(gutter_rect.right() - 8.0, y + row_height / 2.0),
+                            egui::Align2::RIGHT_CENTER,
+                            logical_line.to_string(),
+                            egui::FontId::monospace(12.5),
+                            if logical_line == cursor_line && focused {
+                                INDIGO_DARK
+                            } else {
+                                MUTED
+                            },
                         );
-                        painter.rect_filled(hl, egui::Rounding::same(4.0), SELECTED_BG);
+                        logical_line += 1;
                     }
-                    painter.text(
-                        egui::pos2(gutter_rect.right() - 8.0, y + row_height / 2.0),
-                        egui::Align2::RIGHT_CENTER,
-                        logical_line.to_string(),
-                        egui::FontId::monospace(12.5),
-                        if logical_line == cursor_line && focused { INDIGO_DARK } else { MUTED },
-                    );
-                    logical_line += 1;
                 }
-            }
-            // Ô soạn mã
-            let mut layouter = |ui: &egui::Ui, s: &str, wrap: f32| {
-                ui.fonts(|f| f.layout_job(highlighted_job(kind, s, wrap)))
-            };
-            let output = egui::TextEdit::multiline(text)
-                .id(id)
-                .code_editor()
-                .desired_rows(min_rows)
-                .desired_width(editor_width)
-                .hint_text(hint)
-                .text_color(TEXT)
-                .margin(margin)
-                .layouter(&mut layouter)
-                .show(ui);
-            output_holder = Some(output);
-        });
+                // Ô soạn mã
+                let mut layouter = |ui: &egui::Ui, s: &str, wrap: f32| {
+                    ui.fonts(|f| f.layout_job(highlighted_job(kind, s, wrap)))
+                };
+                let output = egui::TextEdit::multiline(text)
+                    .id(id)
+                    .code_editor()
+                    .desired_rows(min_rows)
+                    .desired_width(editor_width)
+                    .hint_text(hint)
+                    .text_color(TEXT)
+                    .margin(margin)
+                    .layouter(&mut layouter)
+                    .show(ui);
+                output_holder = Some(output);
+            });
         });
     if !expanded {
         height_drag_handle(ui, qid, height, 90.0, 900.0);
@@ -1001,9 +1199,12 @@ fn code_editor(
 
             if skip_closing.is_some() {
                 let pos = (primary + 1).min(total);
-                output.state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
-                    egui::text::CCursor::new(pos),
-                )));
+                output
+                    .state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::one(
+                        egui::text::CCursor::new(pos),
+                    )));
             } else if let Some(open) = pair_insert {
                 let close = closing_pair(open).unwrap();
                 if sel_start != sel_end {
@@ -1012,16 +1213,22 @@ fn code_editor(
                     let end_b = char_to_byte(text, sel_end);
                     let selected = text[start_b..end_b].to_string();
                     text.replace_range(start_b..end_b, &format!("{open}{selected}{close}"));
-                    output.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                        egui::text::CCursor::new(sel_start + 1),
-                        egui::text::CCursor::new(sel_end + 1),
-                    )));
+                    output
+                        .state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(sel_start + 1),
+                            egui::text::CCursor::new(sel_end + 1),
+                        )));
                 } else {
                     let byte_idx = char_to_byte(text, primary);
                     text.insert_str(byte_idx, &format!("{open}{close}"));
-                    output.state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
-                        egui::text::CCursor::new(primary + 1),
-                    )));
+                    output
+                        .state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::one(
+                            egui::text::CCursor::new(primary + 1),
+                        )));
                 }
                 changed = true;
             } else {
@@ -1039,7 +1246,9 @@ fn code_editor(
                     let trimmed = text[line_start..start_b].trim_end();
                     if (kind == EssayKind::Python && trimmed.ends_with(':'))
                         || (kind == EssayKind::Cpp && trimmed.ends_with('{'))
-                        || (kind == EssayKind::Html && trimmed.ends_with('>') && !trimmed.ends_with("/>"))
+                        || (kind == EssayKind::Html
+                            && trimmed.ends_with('>')
+                            && !trimmed.ends_with("/>"))
                     {
                         indent.push_str("    ");
                     }
@@ -1047,9 +1256,12 @@ fn code_editor(
                 };
                 text.replace_range(start_b..end_b, &insert);
                 let pos = sel_start + insert.chars().count();
-                output.state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
-                    egui::text::CCursor::new(pos),
-                )));
+                output
+                    .state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::one(
+                        egui::text::CCursor::new(pos),
+                    )));
                 changed = true;
             }
             cursor_now = output
@@ -1091,20 +1303,26 @@ fn discover(key: &[u8; 32]) -> Result<SocketAddr, String> {
     sock.set_broadcast(true).ok();
     for attempt in 1..=3 {
         let nonce = random_hex(16);
-        let msg = Discover { proof: discover_proof(key, &nonce), nonce: nonce.clone() };
+        let msg = Discover {
+            proof: discover_proof(key, &nonce),
+            nonce: nonce.clone(),
+        };
         let data = serde_json::to_vec(&msg).unwrap();
         sock.send_to(&data, ("255.255.255.255", UDP_PORT))
             .map_err(|e| format!("Không gửi được tín hiệu tìm máy giáo viên: {e}"))?;
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut buf = [0u8; 2048];
-        loop {
-            let Some(remain) = deadline.checked_duration_since(Instant::now()) else { break };
+        while let Some(remain) = deadline.checked_duration_since(Instant::now()) {
             sock.set_read_timeout(Some(remain)).ok();
             match sock.recv_from(&mut buf) {
                 Ok((n, src)) => {
                     if let Ok(reply) = serde_json::from_slice::<DiscoverReply>(&buf[..n]) {
                         if reply.proof == discover_reply_proof(key, &nonce) {
-                            let port = if reply.tcp_port == 0 { TCP_PORT } else { reply.tcp_port };
+                            let port = if reply.tcp_port == 0 {
+                                TCP_PORT
+                            } else {
+                                reply.tcp_port
+                            };
                             return Ok(SocketAddr::new(src.ip(), port));
                         }
                         // Máy trả lời nhưng sai mã phòng: chờ tiếp tới hết hạn.
@@ -1115,10 +1333,12 @@ fn discover(key: &[u8; 32]) -> Result<SocketAddr, String> {
         }
         let _ = attempt;
     }
-    Err("Không tìm thấy máy giáo viên. Kiểm tra: máy giáo viên đã mở chưa, \
+    Err(
+        "Không tìm thấy máy giáo viên. Kiểm tra: máy giáo viên đã mở chưa, \
          hai máy có cùng mạng LAN không, mã phòng có đúng không, \
          tường lửa có chặn chương trình không."
-        .into())
+            .into(),
+    )
 }
 
 /// Bắt tay: frame đầu tiên dùng room_key chứa Hello, nhận Welcome{session},
@@ -1143,7 +1363,7 @@ fn handshake(
     write_frame(&mut stream, &seal(key, 1, &payload))
         .map_err(|e| format!("Gửi thông tin báo danh thất bại: {e}"))?;
 
-    let frame = read_frame(&mut stream)
+    let frame = read_frame_limited(&mut stream, MAX_PREAUTH_FRAME)
         .map_err(|e| format!("Máy giáo viên không phản hồi báo danh: {e}"))?;
     let payload = open(key, &frame, 0)
         .ok_or("Phản hồi của máy giáo viên không xác thực được (sai mã phòng?)")?;
@@ -1152,12 +1372,18 @@ fn handshake(
         Ok(ServerMsg::Error { message }) => return Err(message),
         _ => return Err("Máy giáo viên trả lời không đúng định dạng.".into()),
     };
-    stream.set_read_timeout(None).ok();
+    stream.set_read_timeout(Some(Duration::from_secs(180))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(30))).ok();
     let skey = session_key(key, &session);
     Ok((stream, session, skey, 2))
 }
 
-fn reader_loop(mut stream: TcpStream, skey: [u8; 32], tx: Sender<NetEvent>, alive: Arc<AtomicBool>) {
+fn reader_loop(
+    mut stream: TcpStream,
+    skey: [u8; 32],
+    tx: Sender<NetEvent>,
+    alive: Arc<AtomicBool>,
+) {
     // Counter phía Server reset theo khóa phiên mới nên bắt đầu từ 0.
     let mut last_counter: u64 = 0;
     loop {
@@ -1171,8 +1397,16 @@ fn reader_loop(mut stream: TcpStream, skey: [u8; 32], tx: Sender<NetEvent>, aliv
                 };
                 last_counter = frame.counter;
                 match serde_json::from_str::<ServerMsg>(&payload) {
-                    Ok(ServerMsg::Exam { questions, duration_secs, start_at_unix }) => {
-                        let _ = tx.send(NetEvent::Exam { questions, duration_secs, start_at_unix });
+                    Ok(ServerMsg::Exam {
+                        questions,
+                        duration_secs,
+                        start_at_unix,
+                    }) => {
+                        let _ = tx.send(NetEvent::Exam {
+                            questions,
+                            duration_secs,
+                            start_at_unix,
+                        });
                     }
                     Ok(ServerMsg::CollectNow) => {
                         let _ = tx.send(NetEvent::CollectNow);
@@ -1182,6 +1416,12 @@ fn reader_loop(mut stream: TcpStream, skey: [u8; 32], tx: Sender<NetEvent>, aliv
                     }
                     Ok(ServerMsg::Result { score }) => {
                         let _ = tx.send(NetEvent::Result(score));
+                    }
+                    Ok(ServerMsg::Answers { items }) => {
+                        let _ = tx.send(NetEvent::Answers(items));
+                    }
+                    Ok(ServerMsg::Reopened) => {
+                        let _ = tx.send(NetEvent::Reopened);
                     }
                     Ok(ServerMsg::Error { message }) => {
                         let _ = tx.send(NetEvent::ServerError(message));
@@ -1222,7 +1462,9 @@ fn net_loop(cmd_rx: Receiver<GuiCmd>, evt_tx: Sender<NetEvent>) {
         };
 
         let key = room_key(&params.room);
-        let _ = evt_tx.send(NetEvent::Status("Đang tìm máy giáo viên trong mạng LAN…".into()));
+        let _ = evt_tx.send(NetEvent::Status(
+            "Đang tìm máy giáo viên trong mạng LAN…".into(),
+        ));
         let addr = match discover(&key) {
             Ok(a) => a,
             Err(e) => {
@@ -1230,7 +1472,10 @@ fn net_loop(cmd_rx: Receiver<GuiCmd>, evt_tx: Sender<NetEvent>) {
                 continue;
             }
         };
-        let _ = evt_tx.send(NetEvent::Status(format!("Đã thấy máy giáo viên tại {}, đang báo danh…", addr.ip())));
+        let _ = evt_tx.send(NetEvent::Status(format!(
+            "Đã thấy máy giáo viên tại {}, đang báo danh…",
+            addr.ip()
+        )));
         let (mut stream, session, skey, mut counter) = match handshake(addr, &key, &params) {
             Ok(v) => v,
             Err(e) => {
@@ -1260,9 +1505,15 @@ fn net_loop(cmd_rx: Receiver<GuiCmd>, evt_tx: Sender<NetEvent>) {
                 break 'connected;
             }
             match cmd_rx.recv_timeout(Duration::from_millis(400)) {
-                Ok(GuiCmd::Submit(answers)) => {
-                    let payload =
-                        serde_json::to_string(&ClientMsg::Submit { answers }).unwrap();
+                Ok(GuiCmd::Submit {
+                    submission_id,
+                    answers,
+                }) => {
+                    let payload = serde_json::to_string(&ClientMsg::Submit {
+                        submission_id,
+                        answers,
+                    })
+                    .unwrap();
                     if write_frame(&mut stream, &seal(&skey, counter, &payload)).is_err() {
                         let _ = evt_tx.send(NetEvent::Disconnected(
                             "Gửi bài nộp thất bại do mất kết nối. Bài làm vẫn được lưu trên máy này, hãy kết nối lại để nộp lại."
@@ -1272,9 +1523,19 @@ fn net_loop(cmd_rx: Receiver<GuiCmd>, evt_tx: Sender<NetEvent>) {
                     }
                     counter += 1;
                 }
-                Ok(GuiCmd::Cleaned { removed }) => {
+                Ok(GuiCmd::RequestAnswers(password)) => {
                     let payload =
-                        serde_json::to_string(&ClientMsg::Cleaned { removed }).unwrap();
+                        serde_json::to_string(&ClientMsg::RequestAnswers { password }).unwrap();
+                    if write_frame(&mut stream, &seal(&skey, counter, &payload)).is_err() {
+                        let _ = evt_tx.send(NetEvent::Disconnected(
+                            "Mất kết nối tới máy giáo viên.".into(),
+                        ));
+                        break 'connected;
+                    }
+                    counter += 1;
+                }
+                Ok(GuiCmd::Cleaned { removed }) => {
+                    let payload = serde_json::to_string(&ClientMsg::Cleaned { removed }).unwrap();
                     if write_frame(&mut stream, &seal(&skey, counter, &payload)).is_err() {
                         let _ = evt_tx.send(NetEvent::Disconnected(
                             "Mất kết nối tới máy giáo viên.".into(),
@@ -1338,8 +1599,12 @@ fn apply_theme(ctx: &egui::Context) {
         (TextStyle::Body, FontId::new(15.0, Proportional)),
         (TextStyle::Button, FontId::new(15.0, Proportional)),
         (TextStyle::Small, FontId::new(12.5, Proportional)),
-        (TextStyle::Monospace, FontId::new(14.0, egui::FontFamily::Monospace)),
-    ].into();
+        (
+            TextStyle::Monospace,
+            FontId::new(14.0, egui::FontFamily::Monospace),
+        ),
+    ]
+    .into();
 
     let mut v = egui::Visuals::light();
     v.panel_fill = BG;
@@ -1393,15 +1658,25 @@ fn card_frame() -> egui::Frame {
 }
 
 fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool, width: f32) -> bool {
-    let fill = if enabled { INDIGO } else { egui::Color32::from_rgb(0xC7, 0xD2, 0xFE) };
+    let fill = if enabled {
+        INDIGO
+    } else {
+        egui::Color32::from_rgb(0xC7, 0xD2, 0xFE)
+    };
     ui.add_enabled(
         enabled,
-        egui::Button::new(egui::RichText::new(text).size(15.0).strong().color(egui::Color32::WHITE))
-            .fill(fill)
-            .stroke(egui::Stroke::NONE)
-            .rounding(8.0)
-            .min_size(egui::vec2(width, 44.0)),
-    ).clicked()
+        egui::Button::new(
+            egui::RichText::new(text)
+                .size(15.0)
+                .strong()
+                .color(egui::Color32::WHITE),
+        )
+        .fill(fill)
+        .stroke(egui::Stroke::NONE)
+        .rounding(8.0)
+        .min_size(egui::vec2(width, 44.0)),
+    )
+    .clicked()
 }
 
 fn secondary_button(ui: &mut egui::Ui, text: &str) -> bool {
@@ -1411,7 +1686,8 @@ fn secondary_button(ui: &mut egui::Ui, text: &str) -> bool {
             .stroke(egui::Stroke::new(1.0_f32, TEAL))
             .rounding(8.0)
             .min_size(egui::vec2(0.0, 40.0)),
-    ).clicked()
+    )
+    .clicked()
 }
 
 fn field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
@@ -1461,16 +1737,19 @@ fn centered_card(ui: &mut egui::Ui, max_width: f32, add: impl FnOnce(&mut egui::
 fn choice_row(ui: &mut egui::Ui, letter: &str, text: &str, selected: bool) -> bool {
     let width = ui.available_width();
     let font = egui::FontId::proportional(15.0);
-    let galley = ui.painter().layout(
-        text.to_string(),
-        font,
-        TEXT,
-        (width - 76.0).max(80.0),
-    );
+    let galley = ui
+        .painter()
+        .layout(text.to_string(), font, TEXT, (width - 76.0).max(80.0));
     let height = (galley.size().y + 24.0).max(48.0);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
     let painter = ui.painter();
-    let fill = if selected { SELECTED_BG } else if resp.hovered() { BG } else { CARD };
+    let fill = if selected {
+        SELECTED_BG
+    } else if resp.hovered() {
+        BG
+    } else {
+        CARD
+    };
     let stroke = if selected {
         egui::Stroke::new(1.5_f32, INDIGO)
     } else {
@@ -1484,15 +1763,27 @@ fn choice_row(ui: &mut egui::Ui, letter: &str, text: &str, selected: bool) -> bo
         egui::Align2::CENTER_CENTER,
         letter,
         egui::FontId::proportional(14.0),
-        if selected { egui::Color32::WHITE } else { INDIGO_DARK },
+        if selected {
+            egui::Color32::WHITE
+        } else {
+            INDIGO_DARK
+        },
     );
-    painter.galley(egui::pos2(rect.left() + 56.0, rect.center().y - galley.size().y / 2.0), galley, TEXT);
+    painter.galley(
+        egui::pos2(rect.left() + 56.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        TEXT,
+    );
     resp.clicked()
 }
 
 fn pill_button(ui: &mut egui::Ui, text: &str, selected: bool, color: egui::Color32) -> bool {
     let (fill, fg, stroke) = if selected {
-        (color, egui::Color32::WHITE, egui::Stroke::new(1.0_f32, color))
+        (
+            color,
+            egui::Color32::WHITE,
+            egui::Stroke::new(1.0_f32, color),
+        )
     } else {
         (CARD, MUTED, egui::Stroke::new(1.0_f32, BORDER))
     };
@@ -1502,9 +1793,9 @@ fn pill_button(ui: &mut egui::Ui, text: &str, selected: bool, color: egui::Color
             .stroke(stroke)
             .rounding(10.0)
             .min_size(egui::vec2(84.0, 38.0)),
-    ).clicked()
+    )
+    .clicked()
 }
-
 
 #[derive(PartialEq, Clone, Copy)]
 enum Phase {
@@ -1539,6 +1830,11 @@ struct App {
     confirm_submit: bool,
     /// Đã bấm nộp (hoặc bị thu bài/hết giờ) nhưng chưa nhận Result.
     pending_submit: bool,
+    /// ID lần nộp hiện tại: giữ nguyên khi gửi lại do mất mạng để Server
+    /// nhận diện trùng; giáo viên mở lại thì sinh ID mới.
+    submission_id: Option<String>,
+    answer_password: String,
+    answer_key: Option<Vec<AnswerKeyItem>>,
     score: Option<Score>,
     last_saved_json: String,
     /// Chế độ demo TN_DEMO=1: dữ liệu mẫu, không kết nối/gửi bài/autosave.
@@ -1584,6 +1880,9 @@ impl App {
             deadline_unix: None,
             confirm_submit: false,
             pending_submit: false,
+            submission_id: None,
+            answer_password: String::new(),
+            answer_key: None,
             score: None,
             last_saved_json: String::new(),
             demo: false,
@@ -1596,18 +1895,28 @@ impl App {
         }
     }
 
-
     /// Demo giao diện làm bài (TN_DEMO=1): học sinh mẫu, đề Tin học gồm
     /// trắc nghiệm/Đúng-Sai/ngắn và 4 câu tự luận đủ loại, điền sẵn bài mẫu.
     /// TN_DEMO_ESSAY=text|python|html|excel để cuộn thẳng tới câu đó;
     /// TN_DEMO_EXPAND=text|python|html|short|question để mở sẵn modal bung.
     fn demo(cmd_tx: Sender<GuiCmd>, evt_rx: Receiver<NetEvent>) -> Self {
-        fn q(id: usize, part: u8, kind: QuestionKind, text: &str, choices: &[&str],
-             points: f64, essay_kind: EssayKind) -> PublicQuestion {
+        fn q(
+            id: usize,
+            part: u8,
+            kind: QuestionKind,
+            text: &str,
+            choices: &[&str],
+            points: f64,
+            essay_kind: EssayKind,
+        ) -> PublicQuestion {
             PublicQuestion {
-                id, part, kind, text: text.into(),
+                id,
+                part,
+                kind,
+                text: text.into(),
                 choices: choices.iter().map(|s| s.to_string()).collect(),
-                points, essay_kind,
+                points,
+                essay_kind,
             }
         }
         let questions = vec![
@@ -1655,8 +1964,13 @@ impl App {
             "# Tính tổng 1 + 2 + ... + n\nn = int(input(\"Nhập n: \"))\ntong = 0\nfor i in range(1, n + 1):\n    tong += i\nprint(tong)".into()]);
         answers.insert(8, vec![
             "<!DOCTYPE html>\n<html lang=\"vi\">\n<head>\n    <meta charset=\"UTF-8\">\n    <title>Giới thiệu bản thân</title>\n</head>\n<body>\n    <h1>Nguyễn Văn An</h1>\n    <p>Em học lớp 10A1, thích môn Tin học.</p>\n    <h2>Sở thích</h2>\n    <ul>\n        <li>Lập trình Python</li>\n        <li>Đọc sách</li>\n        <li>Chơi bóng đá</li>\n    </ul>\n</body>\n</html>".into()]);
-        answers.insert(9, vec![format!(
-            "FILE:BangDiem.xlsx:{}", base64_encode(&vec![0u8; 18 * 1024]))]);
+        answers.insert(
+            9,
+            vec![format!(
+                "FILE:BangDiem.xlsx:{}",
+                base64_encode(&vec![0u8; 18 * 1024])
+            )],
+        );
         let target = match std::env::var("TN_DEMO_ESSAY").unwrap_or_default().as_str() {
             "short" => Some(4),
             "python" => Some(7),
@@ -1674,8 +1988,10 @@ impl App {
             "question" => Some(ExpandedView::Question(7)),
             _ => None,
         };
-        let now = SystemTime::now().duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs()).unwrap_or(0);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         App {
             room: "PhongTH".into(),
             stt: "1".into(),
@@ -1691,6 +2007,9 @@ impl App {
             deadline_unix: Some(now + 45 * 60),
             confirm_submit: false,
             pending_submit: false,
+            submission_id: None,
+            answer_password: String::new(),
+            answer_key: None,
             score: None,
             last_saved_json: String::new(),
             demo: true,
@@ -1725,6 +2044,17 @@ impl App {
             .collect()
     }
 
+    fn submit_cmd(&mut self) -> GuiCmd {
+        let id = self
+            .submission_id
+            .get_or_insert_with(|| random_hex(16))
+            .clone();
+        GuiCmd::Submit {
+            submission_id: id,
+            answers: self.collect_answers(),
+        }
+    }
+
     fn do_submit(&mut self) {
         if self.demo {
             self.confirm_submit = false;
@@ -1734,7 +2064,8 @@ impl App {
         self.pending_submit = true;
         self.confirm_submit = false;
         if self.connected {
-            let _ = self.cmd_tx.send(GuiCmd::Submit(self.collect_answers()));
+            let cmd = self.submit_cmd();
+            let _ = self.cmd_tx.send(cmd);
             self.status = "Đã gửi bài, đang chờ máy giáo viên chấm…".into();
         } else {
             self.error = Some(
@@ -1750,10 +2081,14 @@ impl App {
             .filter(|q| {
                 self.answers
                     .get(&q.id)
-                    .map(|v| v.iter().any(|s| {
-                        !s.trim().is_empty()
-                            && parse_file_answer(s).map(|(_, b64)| !b64.is_empty()).unwrap_or(true)
-                    }))
+                    .map(|v| {
+                        v.iter().any(|s| {
+                            !s.trim().is_empty()
+                                && parse_file_answer(s)
+                                    .map(|(_, b64)| !b64.is_empty())
+                                    .unwrap_or(true)
+                        })
+                    })
                     .unwrap_or(false)
             })
             .count()
@@ -1764,13 +2099,24 @@ impl App {
             return;
         }
         // Autosave không lưu nội dung file nộp (chỉ tên file) để tránh phình.
-        let stripped: BTreeMap<usize, Vec<String>> = self.answers.iter().map(|(id, vals)| {
-            (*id, vals.iter().map(|v| match parse_file_answer(v) {
-                Some((name, _)) => format!("FILE:{name}:"),
-                None => v.clone(),
-            }).collect())
-        }).collect();
-        let Ok(json) = serde_json::to_string(&stripped) else { return };
+        let stripped: BTreeMap<usize, Vec<String>> = self
+            .answers
+            .iter()
+            .map(|(id, vals)| {
+                (
+                    *id,
+                    vals.iter()
+                        .map(|v| match parse_file_answer(v) {
+                            Some((name, _)) => format!("FILE:{name}:"),
+                            None => v.clone(),
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        let Ok(json) = serde_json::to_string(&stripped) else {
+            return;
+        };
         if json == self.last_saved_json {
             return;
         }
@@ -1795,15 +2141,21 @@ impl App {
                     self.error = None;
                     if self.phase == Phase::Connecting {
                         self.phase = Phase::WaitingExam;
-                        self.status = "Đã báo danh thành công. Chờ giáo viên gửi đề và lệnh bắt đầu…".into();
+                        self.status =
+                            "Đã báo danh thành công. Chờ giáo viên gửi đề và lệnh bắt đầu…".into();
                     }
                     // Nộp lại bài còn pending sau khi kết nối lại.
                     if self.pending_submit && !self.questions.is_empty() {
-                        let _ = self.cmd_tx.send(GuiCmd::Submit(self.collect_answers()));
+                        let cmd = self.submit_cmd();
+                        let _ = self.cmd_tx.send(cmd);
                         self.status = "Đã kết nối lại và gửi lại bài nộp, đang chờ kết quả…".into();
                     }
                 }
-                NetEvent::Exam { questions, duration_secs, start_at_unix } => {
+                NetEvent::Exam {
+                    questions,
+                    duration_secs,
+                    start_at_unix,
+                } => {
                     // Khôi phục đáp án autosave nếu cùng phiên hoặc cùng bộ
                     // câu hỏi và cùng học sinh.
                     let fp = fingerprint(&questions);
@@ -1811,12 +2163,14 @@ impl App {
                         let same_student = save.stt == self.stt.trim()
                             && save.name == self.name.trim()
                             && save.class == self.class.trim();
-                        let same_exam = save.fingerprint == fp
-                            || Some(&save.session) == self.session.as_ref();
+                        let same_exam =
+                            save.fingerprint == fp || Some(&save.session) == self.session.as_ref();
                         if same_student && same_exam && !save.answers.is_empty() {
-                            let need_reselect = save.answers.values().flatten()
-                                .any(|v| parse_file_answer(v)
-                                    .map(|(_, b64)| b64.is_empty()).unwrap_or(false));
+                            let need_reselect = save.answers.values().flatten().any(|v| {
+                                parse_file_answer(v)
+                                    .map(|(_, b64)| b64.is_empty())
+                                    .unwrap_or(false)
+                            });
                             self.answers = save.answers;
                             self.status = if need_reselect {
                                 "Đã khôi phục bài làm đã lưu. Câu nộp file Word/Excel/PowerPoint: hãy tải lại file trước khi nộp.".into()
@@ -1826,6 +2180,11 @@ impl App {
                         }
                     }
                     self.questions = questions;
+                    if !self.pending_submit {
+                        self.submission_id = None;
+                        self.answer_key = None;
+                        self.score = None;
+                    }
                     self.deadline_unix = Some(start_at_unix + duration_secs);
                     self.phase = Phase::Exam;
                     self.error = None;
@@ -1833,7 +2192,8 @@ impl App {
                     // Không ép fullscreen/always-on-top: học sinh cần chuyển
                     // qua Word/Excel/PowerPoint làm bài rồi quay lại tải lên.
                     if self.pending_submit {
-                        let _ = self.cmd_tx.send(GuiCmd::Submit(self.collect_answers()));
+                        let cmd = self.submit_cmd();
+                        let _ = self.cmd_tx.send(cmd);
                     }
                 }
                 NetEvent::CollectNow => {
@@ -1860,7 +2220,31 @@ impl App {
                     self.error = None;
                     clear_autosave();
                 }
+                NetEvent::Answers(items) => {
+                    self.answer_key = Some(items);
+                    self.error = None;
+                    self.status = "Đáp án của đề bạn đã làm:".into();
+                }
+                NetEvent::Reopened => {
+                    self.score = None;
+                    self.pending_submit = false;
+                    self.submission_id = None;
+                    self.answer_key = None;
+                    self.phase = Phase::Exam;
+                    self.error = None;
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    self.deadline_unix = Some(now + 10 * 60);
+                    self.status =
+                        "Giáo viên đã mở lại bài. Bạn có thêm 10 phút để sửa và nộp lại.".into();
+                }
                 NetEvent::ServerError(message) => {
+                    // Bài đã khóa/quá hạn: không còn chờ kết quả nữa.
+                    if message.contains("đã khóa") || message.contains("quá hạn") {
+                        self.pending_submit = false;
+                    }
                     self.error = Some(message);
                 }
                 NetEvent::Disconnected(message) => {
@@ -1894,7 +2278,12 @@ impl App {
         let mut do_connect = false;
         centered_card(ui, 420.0, |ui| {
             ui.vertical_centered(|ui| {
-                ui.label(egui::RichText::new("Trắc nghiệm LAN").size(24.0).strong().color(TEXT));
+                ui.label(
+                    egui::RichText::new("Trắc nghiệm LAN")
+                        .size(24.0)
+                        .strong()
+                        .color(TEXT),
+                );
                 ui.add_space(2.0);
                 ui.label(egui::RichText::new("Máy học sinh").size(14.0).color(MUTED));
             });
@@ -1905,14 +2294,28 @@ impl App {
             field(ui, "Lớp", &mut self.class, "Ví dụ: 12A1");
             ui.add_space(8.0);
             let width = ui.available_width();
-            if primary_button(ui, if connecting { "Đang kết nối…" } else { "Sẵn sàng" }, valid && !connecting, width) {
+            if primary_button(
+                ui,
+                if connecting {
+                    "Đang kết nối…"
+                } else {
+                    "Sẵn sàng"
+                },
+                valid && !connecting,
+                width,
+            ) {
                 do_connect = true;
             }
             if !valid {
                 ui.add_space(8.0);
                 ui.vertical_centered(|ui| {
-                    ui.label(egui::RichText::new("Nhập đầy đủ mã phòng, STT, họ tên và lớp để tiếp tục.")
-                        .size(12.5).color(MUTED));
+                    ui.label(
+                        egui::RichText::new(
+                            "Nhập đầy đủ mã phòng, STT, họ tên và lớp để tiếp tục.",
+                        )
+                        .size(12.5)
+                        .color(MUTED),
+                    );
                 });
             }
             if connecting {
@@ -1932,25 +2335,42 @@ impl App {
         ui.add_space(56.0);
         centered_card(ui, 460.0, |ui| {
             ui.vertical_centered(|ui| {
-                ui.label(egui::RichText::new(format!("Xin chào {}", self.name))
-                    .size(24.0).strong().color(TEXT));
+                ui.label(
+                    egui::RichText::new(format!("Xin chào {}", self.name))
+                        .size(24.0)
+                        .strong()
+                        .color(TEXT),
+                );
                 ui.add_space(2.0);
-                ui.label(egui::RichText::new(format!("Lớp {} · STT {}", self.class, self.stt))
-                    .size(14.0).color(MUTED));
+                ui.label(
+                    egui::RichText::new(format!("Lớp {} · STT {}", self.class, self.stt))
+                        .size(14.0)
+                        .color(MUTED),
+                );
                 ui.add_space(20.0);
                 ui.horizontal(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
                     ui.painter().circle_filled(rect.center(), 6.0, TEAL);
-                    ui.label(egui::RichText::new("Đã kết nối tới máy giáo viên")
-                        .size(15.0).strong().color(TEAL));
+                    ui.label(
+                        egui::RichText::new("Đã kết nối tới máy giáo viên")
+                            .size(15.0)
+                            .strong()
+                            .color(TEAL),
+                    );
                 });
                 ui.add_space(12.0);
                 ui.spinner();
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new(&self.status).size(14.0).color(MUTED));
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new("Giữ nguyên màn hình này, đề sẽ tự hiện khi giáo viên bắt đầu.")
-                    .size(12.5).color(MUTED));
+                ui.label(
+                    egui::RichText::new(
+                        "Giữ nguyên màn hình này, đề sẽ tự hiện khi giáo viên bắt đầu.",
+                    )
+                    .size(12.5)
+                    .color(MUTED),
+                );
             });
         });
     }
@@ -1969,15 +2389,31 @@ impl App {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new(&self.name).size(16.0).strong().color(TEXT));
-                        ui.label(egui::RichText::new(format!("Lớp {} · STT {}", self.class, self.stt))
-                            .size(12.5).color(MUTED));
+                        ui.label(
+                            egui::RichText::new(&self.name)
+                                .size(16.0)
+                                .strong()
+                                .color(TEXT),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("Lớp {} · STT {}", self.class, self.stt))
+                                .size(12.5)
+                                .color(MUTED),
+                        );
                     });
                     ui.add_space(24.0);
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new(format!("Đã làm {answered}/{total} câu"))
-                            .size(14.0).strong().color(TEXT));
-                        let frac = if total == 0 { 0.0 } else { answered as f32 / total as f32 };
+                        ui.label(
+                            egui::RichText::new(format!("Đã làm {answered}/{total} câu"))
+                                .size(14.0)
+                                .strong()
+                                .color(TEXT),
+                        );
+                        let frac = if total == 0 {
+                            0.0
+                        } else {
+                            answered as f32 / total as f32
+                        };
                         ui.add(egui::ProgressBar::new(frac).fill(TEAL).desired_width(180.0));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1990,9 +2426,17 @@ impl App {
                         let (m, s) = (remaining.max(0) / 60, remaining.max(0) % 60);
                         let color = if remaining <= 60 { RED } else { INDIGO };
                         ui.vertical(|ui| {
-                            ui.label(egui::RichText::new(format!("{m:02}:{s:02}"))
-                                .size(26.0).strong().color(color));
-                            ui.label(egui::RichText::new("thời gian còn lại").size(12.5).color(MUTED));
+                            ui.label(
+                                egui::RichText::new(format!("{m:02}:{s:02}"))
+                                    .size(26.0)
+                                    .strong()
+                                    .color(color),
+                            );
+                            ui.label(
+                                egui::RichText::new("thời gian còn lại")
+                                    .size(12.5)
+                                    .color(MUTED),
+                            );
                         });
                     });
                 });
@@ -2007,8 +2451,12 @@ impl App {
                 .inner_margin(egui::Margin::symmetric(16.0, 10.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Demo tự luận:")
-                            .size(14.0).strong().color(TEXT));
+                        ui.label(
+                            egui::RichText::new("Demo tự luận:")
+                                .size(14.0)
+                                .strong()
+                                .color(TEXT),
+                        );
                         let labels = [
                             (6usize, "Viết trình bày"),
                             (7, "Python"),
@@ -2019,12 +2467,15 @@ impl App {
                         for (qid, label) in labels {
                             let selected = self.demo_scroll_target == Some(qid);
                             let btn = egui::Button::new(
-                                egui::RichText::new(label).size(14.0).strong()
-                                    .color(if selected { egui::Color32::WHITE } else { TEXT }))
-                                .fill(if selected { INDIGO } else { CARD })
-                                .stroke(egui::Stroke::new(1.0_f32, BORDER))
-                                .rounding(10.0)
-                                .min_size(egui::vec2(bw, 38.0));
+                                egui::RichText::new(label)
+                                    .size(14.0)
+                                    .strong()
+                                    .color(if selected { egui::Color32::WHITE } else { TEXT }),
+                            )
+                            .fill(if selected { INDIGO } else { CARD })
+                            .stroke(egui::Stroke::new(1.0_f32, BORDER))
+                            .rounding(10.0)
+                            .min_size(egui::vec2(bw, 38.0));
                             if ui.add(btn).clicked() {
                                 self.demo_scroll_target = Some(qid);
                                 self.demo_scroll_frames = 30;
@@ -2043,8 +2494,13 @@ impl App {
                 .inner_margin(egui::Margin::symmetric(16.0, 12.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Mất kết nối tới máy giáo viên. Bài làm vẫn được lưu trên máy này.")
-                            .size(14.0).color(RED));
+                        ui.label(
+                            egui::RichText::new(
+                                "Mất kết nối tới máy giáo viên. Bài làm vẫn được lưu trên máy này.",
+                            )
+                            .size(14.0)
+                            .color(RED),
+                        );
                         if secondary_button(ui, "Kết nối lại") {
                             self.error = None;
                             self.connect();
@@ -2336,9 +2792,13 @@ impl App {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label(egui::RichText::new(format!(
-                        "Bạn đã làm {answered}/{total} câu. Nộp bài rồi sẽ không sửa được nữa."
-                    )).size(15.0).color(TEXT));
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Bạn đã làm {answered}/{total} câu. Nộp bài rồi sẽ không sửa được nữa."
+                        ))
+                        .size(15.0)
+                        .color(TEXT),
+                    );
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         if primary_button(ui, "Nộp bài", true, 120.0) {
@@ -2362,8 +2822,11 @@ impl App {
 
     /// Số thứ tự câu trong phần của nó (khớp nhãn "Câu n" trên thẻ).
     fn question_number(&self, qid: usize) -> usize {
-        let Some(q) = self.questions.iter().find(|q| q.id == qid) else { return 0 };
-        self.questions.iter()
+        let Some(q) = self.questions.iter().find(|q| q.id == qid) else {
+            return 0;
+        };
+        self.questions
+            .iter()
             .filter(|other| other.part == q.part)
             .position(|other| other.id == qid)
             .map(|i| i + 1)
@@ -2408,7 +2871,11 @@ impl App {
             egui::Order::Background,
             egui::Id::new("expanded-dim"),
         ))
-        .rect_filled(screen, egui::Rounding::ZERO, egui::Color32::from_black_alpha(90));
+        .rect_filled(
+            screen,
+            egui::Rounding::ZERO,
+            egui::Color32::from_black_alpha(90),
+        );
 
         let mut open = true;
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -2558,21 +3025,36 @@ impl App {
         let mut exit = false;
         centered_card(ui, 560.0, |ui| {
             ui.vertical_centered(|ui| {
-                ui.label(egui::RichText::new("Đã nộp bài").size(24.0).strong().color(TEXT));
+                ui.label(
+                    egui::RichText::new("Đã nộp bài")
+                        .size(24.0)
+                        .strong()
+                        .color(TEXT),
+                );
                 ui.add_space(2.0);
-                ui.label(egui::RichText::new(format!("{} · Lớp {} · STT {}", self.name, self.class, self.stt))
-                    .size(14.0).color(MUTED));
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} · Lớp {} · STT {}",
+                        self.name, self.class, self.stt
+                    ))
+                    .size(14.0)
+                    .color(MUTED),
+                );
             });
             if let Some(sc) = &self.score {
                 ui.add_space(20.0);
                 ui.vertical_centered(|ui| {
-                    ui.label(egui::RichText::new(format!("{:.2}", sc.total))
-                        .size(52.0).strong().color(INDIGO));
+                    ui.label(
+                        egui::RichText::new(format!("{:.2}", sc.total))
+                            .size(52.0)
+                            .strong()
+                            .color(INDIGO),
+                    );
                     ui.label(egui::RichText::new("tổng điểm").size(12.5).color(MUTED));
                 });
                 ui.add_space(20.0);
-                let has_essay = self.questions.iter()
-                    .any(|q| q.kind == QuestionKind::Essay) || sc.essay > 0.0;
+                let has_essay =
+                    self.questions.iter().any(|q| q.kind == QuestionKind::Essay) || sc.essay > 0.0;
                 let mut parts = vec![
                     ("Phần 1", "Trắc nghiệm", sc.part1),
                     ("Phần 2", "Đúng / Sai", sc.part2),
@@ -2591,9 +3073,15 @@ impl App {
                             .inner_margin(egui::Margin::symmetric(12.0, 14.0))
                             .show(col, |ui| {
                                 ui.vertical_centered(|ui| {
-                                    ui.label(egui::RichText::new(format!("{value:.2}"))
-                                        .size(22.0).strong().color(TEXT));
-                                    ui.label(egui::RichText::new(*title).size(12.5).strong().color(TEAL));
+                                    ui.label(
+                                        egui::RichText::new(format!("{value:.2}"))
+                                            .size(22.0)
+                                            .strong()
+                                            .color(TEXT),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(*title).size(12.5).strong().color(TEAL),
+                                    );
                                     ui.label(egui::RichText::new(*sub).size(12.5).color(MUTED));
                                 });
                             });
@@ -2609,6 +3097,43 @@ impl App {
                 }
             }
             ui.add_space(20.0);
+            // Xem đáp án: chỉ sau khi giáo viên kết thúc buổi thi và nhập
+            // đúng mật khẩu trong đề; Server kiểm tra cả hai điều kiện.
+            ui.separator();
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new("Xem đáp án sau buổi thi")
+                    .strong()
+                    .color(TEXT),
+            );
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    egui::vec2(220.0, 36.0),
+                    egui::TextEdit::singleline(&mut self.answer_password)
+                        .password(true)
+                        .hint_text("Mật khẩu giáo viên cung cấp"),
+                );
+                if secondary_button(ui, "Xem đáp án") {
+                    let pw = self.answer_password.clone();
+                    let _ = self.cmd_tx.send(GuiCmd::RequestAnswers(pw));
+                }
+            });
+            if let Some(items) = &self.answer_key {
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        for item in items {
+                            ui.label(format!(
+                                "Phần {} · Câu {}: {}",
+                                item.part,
+                                item.question_id,
+                                item.correct.join(" / ")
+                            ));
+                        }
+                    });
+            }
+            ui.add_space(16.0);
             let width = ui.available_width();
             if primary_button(ui, "Thoát", true, width) {
                 exit = true;
@@ -2637,8 +3162,11 @@ impl eframe::App for App {
 
         self.autosave_if_changed();
 
-        let panel = egui::CentralPanel::default()
-            .frame(egui::Frame::default().fill(BG).inner_margin(egui::Margin::same(24.0)));
+        let panel = egui::CentralPanel::default().frame(
+            egui::Frame::default()
+                .fill(BG)
+                .inner_margin(egui::Margin::same(24.0)),
+        );
         panel.show(ctx, |ui| {
             if let Some(err) = self.error.clone() {
                 if self.phase != Phase::Exam {
@@ -2671,17 +3199,23 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Trắc nghiệm LAN – Học sinh")
-            .with_inner_size(if std::env::var("TN_DEMO").map(|v| v == "1").unwrap_or(false) {
-                [1280.0, 900.0]
-            } else {
-                [960.0, 700.0]
-            }),
+            .with_inner_size(
+                if std::env::var("TN_DEMO").map(|v| v == "1").unwrap_or(false) {
+                    [1280.0, 900.0]
+                } else {
+                    [960.0, 700.0]
+                },
+            ),
         ..Default::default()
     };
     eframe::run_native(
         "Trắc nghiệm LAN – Học sinh",
         options,
-        Box::new(|cc| { install_vietnamese_font(&cc.egui_ctx); apply_theme(&cc.egui_ctx); Ok(Box::new(App::new())) }),
+        Box::new(|cc| {
+            install_vietnamese_font(&cc.egui_ctx);
+            apply_theme(&cc.egui_ctx);
+            Ok(Box::new(App::new()))
+        }),
     )
 }
 
@@ -2693,8 +3227,15 @@ fn install_vietnamese_font(ctx: &eframe::egui::Context) {
             "../../../assets/BeVietnamPro-Regular.ttf"
         )),
     );
-    for family in [eframe::egui::FontFamily::Proportional, eframe::egui::FontFamily::Monospace] {
-        fonts.families.entry(family).or_default().insert(0, "be-vietnam".to_owned());
+    for family in [
+        eframe::egui::FontFamily::Proportional,
+        eframe::egui::FontFamily::Monospace,
+    ] {
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .insert(0, "be-vietnam".to_owned());
     }
     ctx.set_fonts(fonts);
 }
@@ -2702,9 +3243,9 @@ fn install_vietnamese_font(ctx: &eframe::egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::{
-        base64_encode, clean_temp_files_in, cursor_line_col, highlight_sections,
-        is_long_question, parse_file_answer, rows_for_height, EssayKind, PublicQuestion,
-        QuestionKind, SYN_COMMENT, SYN_KEYWORD, SYN_NUMBER, SYN_STRING, SYN_TAG,
+        base64_encode, clean_temp_files_in, cursor_line_col, highlight_sections, is_long_question,
+        parse_file_answer, rows_for_height, EssayKind, PublicQuestion, QuestionKind, SYN_COMMENT,
+        SYN_KEYWORD, SYN_NUMBER, SYN_STRING, SYN_TAG,
     };
 
     #[test]
@@ -2714,7 +3255,10 @@ mod tests {
         assert_eq!(base64_encode(b"fo"), "Zm8=");
         assert_eq!(base64_encode(b"foo"), "Zm9v");
         assert_eq!(base64_encode(b"hello world"), "aGVsbG8gd29ybGQ=");
-        assert_eq!(parse_file_answer("FILE:bai.docx:Zm9v"), Some(("bai.docx", "Zm9v")));
+        assert_eq!(
+            parse_file_answer("FILE:bai.docx:Zm9v"),
+            Some(("bai.docx", "Zm9v"))
+        );
         assert_eq!(parse_file_answer("FILE:bai.docx:"), Some(("bai.docx", "")));
     }
 
@@ -2770,9 +3314,18 @@ mod tests {
     #[test]
     fn highlight_covers_every_byte() {
         for (kind, code) in [
-            (EssayKind::Python, "def f(x): # chú thích\n    return f\"tổng {x + 1.5}\"  # 42\n"),
-            (EssayKind::Cpp, "#include <bits/stdc++.h>\nint main() { /* c */ std::cout << \"hi\" << 3.14; }"),
-            (EssayKind::Html, "<!-- ghi chú --><p class=\"x\">Xin chào 123</p>"),
+            (
+                EssayKind::Python,
+                "def f(x): # chú thích\n    return f\"tổng {x + 1.5}\"  # 42\n",
+            ),
+            (
+                EssayKind::Cpp,
+                "#include <bits/stdc++.h>\nint main() { /* c */ std::cout << \"hi\" << 3.14; }",
+            ),
+            (
+                EssayKind::Html,
+                "<!-- ghi chú --><p class=\"x\">Xin chào 123</p>",
+            ),
             (EssayKind::Python, ""),
             (EssayKind::Python, "x = 'chưa đóng nháy"),
         ] {
