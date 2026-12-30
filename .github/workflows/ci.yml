@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   linux:
@@ -23,6 +24,19 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo build --workspace --release
+      - name: Package Linux binaries
+        run: |
+          mkdir -p dist/TracnghiemLAN-linux
+          cp target/release/tn-server target/release/tn-client dist/TracnghiemLAN-linux/
+          cp README.md dist/TracnghiemLAN-linux/ || true
+          cd dist && zip -r TracnghiemLAN-linux.zip TracnghiemLAN-linux
+      - name: Upload Linux test build
+        uses: actions/upload-artifact@v4
+        with:
+          name: TracnghiemLAN-linux-${{ github.sha }}
+          path: dist/TracnghiemLAN-linux.zip
+          if-no-files-found: error
+          retention-days: 30
 
   windows:
     name: Windows (test, build)
@@ -33,3 +47,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
       - run: cargo build --workspace --release
+      - name: Package Windows binaries
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/TracnghiemLAN-windows | Out-Null
+          Copy-Item target/release/tn-server.exe, target/release/tn-client.exe dist/TracnghiemLAN-windows/
+          if (Test-Path README.md) { Copy-Item README.md dist/TracnghiemLAN-windows/ }
+          Compress-Archive -Path dist/TracnghiemLAN-windows -DestinationPath dist/TracnghiemLAN-windows.zip -Force
+      - name: Upload Windows test build
+        uses: actions/upload-artifact@v4
+        with:
+          name: TracnghiemLAN-windows-${{ github.sha }}
+          path: dist/TracnghiemLAN-windows.zip
+          if-no-files-found: error
+          retention-days: 30
