@@ -11,7 +11,10 @@
 //!   bằng tn_core::open.
 //! - Đáp án không xuống máy học sinh: server make_paper riêng từng máy,
 //!   giữ key theo STT và tự chấm khi nhận Submit.
-//! - Kết quả lưu bền vào results.json cạnh file exe, ghi lại mỗi lần nộp.
+//! - Kết quả lưu bền trong thư mục dữ liệu người dùng
+//!   (Linux ~/.local/share/TracnghiemLAN/Server, Windows %APPDATA%),
+//!   ghi lại mỗi lần nộp; dữ liệu cũ cạnh exe được migration tự động.
+//! - Giao thức v2 mã hóa ChaCha20-Poly1305; ngân hàng đề .docx cũ vẫn đọc được.
 
 mod bank;
 
@@ -23,15 +26,16 @@ use std::io::Write as _;
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tn_core::{
-    discover_proof, discover_reply_proof, essay_test_score, export_docx, make_paper, open,
-    parse_exam_docx, random_hex, read_frame, room_key, run_tests, score, seal, session_key,
-    validate_exam, write_frame, Answer, ClientMsg, Discover, DiscoverReply, EssayKind, Exam,
-    PublicQuestion, Question, QuestionKind, Score, ServerMsg, ShortMode, TestCase, TestResult,
-    TCP_PORT, UDP_PORT,
+    base64_decode, discover_proof, discover_reply_proof, essay_test_score, export_docx, make_paper,
+    open, parse_exam_docx, random_hex, read_frame, read_frame_limited, room_key, run_tests,
+    sanitize_answers, score, seal, session_key, sha256_hex, submission_deadline, validate_exam,
+    validate_office_file, write_frame, Answer, AnswerKeyItem, ClientMsg, Discover, DiscoverReply,
+    EssayKind, Exam, PublicQuestion, Question, QuestionKind, Score, ServerMsg, ShortMode, TestCase,
+    TestResult, MAX_PREAUTH_FRAME, TCP_PORT, UDP_PORT,
 };
 
 const ONLINE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -67,8 +71,12 @@ fn install_theme(ctx: &egui::Context) {
         (TextStyle::Body, FontId::new(14.5, Proportional)),
         (TextStyle::Button, FontId::new(14.5, Proportional)),
         (TextStyle::Small, FontId::new(12.5, Proportional)),
-        (TextStyle::Monospace, FontId::new(13.0, egui::FontFamily::Monospace)),
-    ].into();
+        (
+            TextStyle::Monospace,
+            FontId::new(13.0, egui::FontFamily::Monospace),
+        ),
+    ]
+    .into();
 
     let mut v = egui::Visuals::light();
     v.panel_fill = BG;
@@ -80,8 +88,13 @@ fn install_theme(ctx: &egui::Context) {
     v.selection.bg_fill = SOFT;
     v.selection.stroke = egui::Stroke::new(1.0_f32, INDIGO);
     let rounding = egui::Rounding::same(8.0);
-    for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive,
-              &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+    for w in [
+        &mut v.widgets.noninteractive,
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
         w.rounding = rounding;
         w.fg_stroke = egui::Stroke::new(1.0_f32, TEXT);
     }
@@ -120,66 +133,141 @@ fn section_title(ui: &mut egui::Ui, text: &str) {
 }
 
 fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.add(egui::Button::new(egui::RichText::new(text).color(egui::Color32::WHITE).strong())
-        .fill(INDIGO).rounding(8.0))
+    ui.add(
+        egui::Button::new(
+            egui::RichText::new(text)
+                .color(egui::Color32::WHITE)
+                .strong(),
+        )
+        .fill(INDIGO)
+        .rounding(8.0),
+    )
 }
 fn secondary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.add(egui::Button::new(egui::RichText::new(text).color(TEXT))
-        .fill(CARD).stroke(egui::Stroke::new(1.0_f32, BORDER)).rounding(8.0))
+    ui.add(
+        egui::Button::new(egui::RichText::new(text).color(TEXT))
+            .fill(CARD)
+            .stroke(egui::Stroke::new(1.0_f32, BORDER))
+            .rounding(8.0),
+    )
 }
 
 fn secondary_button_sized(ui: &mut egui::Ui, width: f32, text: &str) -> egui::Response {
-    ui.add_sized(egui::vec2(width, CONTROL_H),
+    ui.add_sized(
+        egui::vec2(width, CONTROL_H),
         egui::Button::new(egui::RichText::new(text).color(TEXT))
-            .fill(CARD).stroke(egui::Stroke::new(1.0_f32, BORDER)).rounding(8.0))
+            .fill(CARD)
+            .stroke(egui::Stroke::new(1.0_f32, BORDER))
+            .rounding(8.0),
+    )
 }
-fn primary_button_enabled_sized(ui: &mut egui::Ui, enabled: bool, width: f32, text: &str) -> egui::Response {
+fn primary_button_enabled_sized(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    width: f32,
+    text: &str,
+) -> egui::Response {
     ui.add_enabled_ui(enabled, |ui| {
-        ui.add_sized(egui::vec2(width, CONTROL_H),
-            egui::Button::new(egui::RichText::new(text).color(egui::Color32::WHITE).strong())
-                .fill(if enabled { INDIGO } else { egui::Color32::from_rgb(0xC7, 0xD2, 0xFE) })
-                .rounding(8.0))
-    }).inner
+        ui.add_sized(
+            egui::vec2(width, CONTROL_H),
+            egui::Button::new(
+                egui::RichText::new(text)
+                    .color(egui::Color32::WHITE)
+                    .strong(),
+            )
+            .fill(if enabled {
+                INDIGO
+            } else {
+                egui::Color32::from_rgb(0xC7, 0xD2, 0xFE)
+            })
+            .rounding(8.0),
+        )
+    })
+    .inner
 }
-fn teal_button_enabled_sized(ui: &mut egui::Ui, enabled: bool, width: f32, text: &str) -> egui::Response {
+fn teal_button_enabled_sized(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    width: f32,
+    text: &str,
+) -> egui::Response {
     ui.add_enabled_ui(enabled, |ui| {
-        ui.add_sized(egui::vec2(width, CONTROL_H),
-            egui::Button::new(egui::RichText::new(text).color(egui::Color32::WHITE).strong())
-                .fill(if enabled { TEAL } else { egui::Color32::from_rgb(0x99, 0xF6, 0xE4) })
-                .rounding(8.0))
-    }).inner
+        ui.add_sized(
+            egui::vec2(width, CONTROL_H),
+            egui::Button::new(
+                egui::RichText::new(text)
+                    .color(egui::Color32::WHITE)
+                    .strong(),
+            )
+            .fill(if enabled {
+                TEAL
+            } else {
+                egui::Color32::from_rgb(0x99, 0xF6, 0xE4)
+            })
+            .rounding(8.0),
+        )
+    })
+    .inner
 }
-fn secondary_button_enabled_sized(ui: &mut egui::Ui, enabled: bool, width: f32, text: &str) -> egui::Response {
-    ui.add_enabled_ui(enabled, |ui| secondary_button_sized(ui, width, text)).inner
+fn secondary_button_enabled_sized(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    width: f32,
+    text: &str,
+) -> egui::Response {
+    ui.add_enabled_ui(enabled, |ui| secondary_button_sized(ui, width, text))
+        .inner
 }
 
 fn pill_tab(ui: &mut egui::Ui, selected: bool, text: &str) -> egui::Response {
-    let (fill, color) = if selected { (INDIGO, egui::Color32::WHITE) } else { (BG, MUTED) };
-    ui.add(egui::Button::new(egui::RichText::new(text).color(color).strong())
-        .fill(fill).stroke(egui::Stroke::NONE).rounding(999.0))
+    let (fill, color) = if selected {
+        (INDIGO, egui::Color32::WHITE)
+    } else {
+        (BG, MUTED)
+    };
+    ui.add(
+        egui::Button::new(egui::RichText::new(text).color(color).strong())
+            .fill(fill)
+            .stroke(egui::Stroke::NONE)
+            .rounding(999.0),
+    )
 }
 
 /// Thẻ có kích thước tối thiểu cố định (tính cả inner margin 16px) để
 /// không co theo nội dung: các thẻ cạnh nhau luôn bằng nhau, full chiều ngang.
-fn card_sized<R>(ui: &mut egui::Ui, width: f32, height: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    card().show(ui, |ui| {
-        ui.set_min_width((width - 32.0).max(0.0));
-        if height > 0.0 {
-            ui.set_min_height((height - 32.0).max(0.0));
-        }
-        add(ui)
-    }).inner
+fn card_sized<R>(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    card()
+        .show(ui, |ui| {
+            ui.set_min_width((width - 32.0).max(0.0));
+            if height > 0.0 {
+                ui.set_min_height((height - 32.0).max(0.0));
+            }
+            add(ui)
+        })
+        .inner
 }
 
 fn stat_card(ui: &mut egui::Ui, width: f32, label: &str, value: usize, accent: egui::Color32) {
-    card().inner_margin(egui::Margin::symmetric(18.0, 12.0)).show(ui, |ui| {
-        ui.set_min_width((width - 36.0).max(0.0));
-        ui.set_min_height(60.0);
-        ui.vertical(|ui| {
-            ui.label(egui::RichText::new(value.to_string()).size(24.0).strong().color(accent));
-            ui.label(egui::RichText::new(label).size(12.5).color(MUTED));
+    card()
+        .inner_margin(egui::Margin::symmetric(18.0, 12.0))
+        .show(ui, |ui| {
+            ui.set_min_width((width - 36.0).max(0.0));
+            ui.set_min_height(60.0);
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new(value.to_string())
+                        .size(24.0)
+                        .strong()
+                        .color(accent),
+                );
+                ui.label(egui::RichText::new(label).size(12.5).color(MUTED));
+            });
         });
-    });
 }
 
 /// Nhãn bề rộng cố định để các ô nhập thẳng hàng theo cột.
@@ -243,14 +331,19 @@ fn form_row<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -
             fixed_label(ui, FORM_LABEL_W, label);
             add(ui)
         },
-    ).inner
+    )
+    .inner
 }
 
 /// Nút icon vuông nhỏ kèm tooltip tiếng Việt (bản test giao diện).
 fn icon_button(ui: &mut egui::Ui, icon: &str, tooltip: &str) -> egui::Response {
-    let resp = ui.add_sized(egui::vec2(34.0, 34.0),
-        egui::Button::new("").fill(CARD)
-            .stroke(egui::Stroke::new(1.0_f32, BORDER)).rounding(8.0));
+    let resp = ui.add_sized(
+        egui::vec2(34.0, 34.0),
+        egui::Button::new("")
+            .fill(CARD)
+            .stroke(egui::Stroke::new(1.0_f32, BORDER))
+            .rounding(8.0),
+    );
     // Vẽ icon bằng nét vẽ để không phụ thuộc glyph của font.
     let c = resp.rect.center();
     let col = TEXT;
@@ -263,30 +356,91 @@ fn icon_button(ui: &mut egui::Ui, icon: &str, tooltip: &str) -> egui::Response {
         }
         "up" => {
             pt.line_segment([egui::pos2(c.x, c.y + 7.0), egui::pos2(c.x, c.y - 7.0)], s);
-            pt.line_segment([egui::pos2(c.x - 5.0, c.y - 2.0), egui::pos2(c.x, c.y - 7.0)], s);
-            pt.line_segment([egui::pos2(c.x + 5.0, c.y - 2.0), egui::pos2(c.x, c.y - 7.0)], s);
+            pt.line_segment(
+                [egui::pos2(c.x - 5.0, c.y - 2.0), egui::pos2(c.x, c.y - 7.0)],
+                s,
+            );
+            pt.line_segment(
+                [egui::pos2(c.x + 5.0, c.y - 2.0), egui::pos2(c.x, c.y - 7.0)],
+                s,
+            );
         }
         "down" => {
             pt.line_segment([egui::pos2(c.x, c.y - 7.0), egui::pos2(c.x, c.y + 7.0)], s);
-            pt.line_segment([egui::pos2(c.x - 5.0, c.y + 2.0), egui::pos2(c.x, c.y + 7.0)], s);
-            pt.line_segment([egui::pos2(c.x + 5.0, c.y + 2.0), egui::pos2(c.x, c.y + 7.0)], s);
+            pt.line_segment(
+                [egui::pos2(c.x - 5.0, c.y + 2.0), egui::pos2(c.x, c.y + 7.0)],
+                s,
+            );
+            pt.line_segment(
+                [egui::pos2(c.x + 5.0, c.y + 2.0), egui::pos2(c.x, c.y + 7.0)],
+                s,
+            );
         }
         "dup" => {
-            pt.rect_stroke(egui::Rect::from_min_size(
-                egui::pos2(c.x - 7.0, c.y - 3.0), egui::vec2(10.0, 10.0)), 2.0, s);
-            pt.rect_stroke(egui::Rect::from_min_size(
-                egui::pos2(c.x - 3.0, c.y - 7.0), egui::vec2(10.0, 10.0)), 2.0, s);
+            pt.rect_stroke(
+                egui::Rect::from_min_size(egui::pos2(c.x - 7.0, c.y - 3.0), egui::vec2(10.0, 10.0)),
+                2.0,
+                s,
+            );
+            pt.rect_stroke(
+                egui::Rect::from_min_size(egui::pos2(c.x - 3.0, c.y - 7.0), egui::vec2(10.0, 10.0)),
+                2.0,
+                s,
+            );
         }
         "expand" => {
-            pt.line_segment([egui::pos2(c.x - 6.0, c.y + 6.0), egui::pos2(c.x + 6.0, c.y - 6.0)], s);
-            pt.line_segment([egui::pos2(c.x + 1.0, c.y - 6.0), egui::pos2(c.x + 6.0, c.y - 6.0)], s);
-            pt.line_segment([egui::pos2(c.x + 6.0, c.y - 1.0), egui::pos2(c.x + 6.0, c.y - 6.0)], s);
-            pt.line_segment([egui::pos2(c.x - 6.0, c.y + 1.0), egui::pos2(c.x - 6.0, c.y + 6.0)], s);
-            pt.line_segment([egui::pos2(c.x - 1.0, c.y + 6.0), egui::pos2(c.x - 6.0, c.y + 6.0)], s);
+            pt.line_segment(
+                [
+                    egui::pos2(c.x - 6.0, c.y + 6.0),
+                    egui::pos2(c.x + 6.0, c.y - 6.0),
+                ],
+                s,
+            );
+            pt.line_segment(
+                [
+                    egui::pos2(c.x + 1.0, c.y - 6.0),
+                    egui::pos2(c.x + 6.0, c.y - 6.0),
+                ],
+                s,
+            );
+            pt.line_segment(
+                [
+                    egui::pos2(c.x + 6.0, c.y - 1.0),
+                    egui::pos2(c.x + 6.0, c.y - 6.0),
+                ],
+                s,
+            );
+            pt.line_segment(
+                [
+                    egui::pos2(c.x - 6.0, c.y + 1.0),
+                    egui::pos2(c.x - 6.0, c.y + 6.0),
+                ],
+                s,
+            );
+            pt.line_segment(
+                [
+                    egui::pos2(c.x - 1.0, c.y + 6.0),
+                    egui::pos2(c.x - 6.0, c.y + 6.0),
+                ],
+                s,
+            );
         }
-        _ => { // "x" xóa
-            pt.line_segment([egui::pos2(c.x - 5.0, c.y - 5.0), egui::pos2(c.x + 5.0, c.y + 5.0)], s);
-            pt.line_segment([egui::pos2(c.x + 5.0, c.y - 5.0), egui::pos2(c.x - 5.0, c.y + 5.0)], s);
+        _ => {
+            // "x" xóa
+            pt.line_segment(
+                [
+                    egui::pos2(c.x - 5.0, c.y - 5.0),
+                    egui::pos2(c.x + 5.0, c.y + 5.0),
+                ],
+                s,
+            );
+            pt.line_segment(
+                [
+                    egui::pos2(c.x + 5.0, c.y - 5.0),
+                    egui::pos2(c.x - 5.0, c.y + 5.0),
+                ],
+                s,
+            );
         }
     }
     resp.on_hover_text(tooltip)
@@ -303,24 +457,33 @@ fn editor_resize_handle(
 ) {
     let handle = egui::Rect::from_min_size(
         egui::pos2(rect.right() - 18.0, rect.bottom() - 18.0),
-        egui::vec2(18.0, 18.0));
+        egui::vec2(18.0, 18.0),
+    );
     let drag = ui.interact(handle, ui.id().with(("resize", key)), egui::Sense::drag());
     if drag.dragged() {
         let nh = (height + drag.drag_delta().y).clamp(min_h, 520.0);
         heights.insert(key.to_string(), nh);
     }
-    let col = if drag.hovered() || drag.dragged() { INDIGO } else { MUTED };
+    let col = if drag.hovered() || drag.dragged() {
+        INDIGO
+    } else {
+        MUTED
+    };
     for i in 0..3 {
         let o = 4.0 + i as f32 * 4.0;
         ui.painter().line_segment(
-            [egui::pos2(handle.right() - o, handle.bottom() - 2.0),
-             egui::pos2(handle.right() - 2.0, handle.bottom() - o)],
-            egui::Stroke::new(1.2_f32, col));
+            [
+                egui::pos2(handle.right() - o, handle.bottom() - 2.0),
+                egui::pos2(handle.right() - 2.0, handle.bottom() - o),
+            ],
+            egui::Stroke::new(1.2_f32, col),
+        );
     }
     drag.on_hover_text("Kéo để giãn chiều cao ô soạn");
 }
 
 /// Thân ô soạn nhiều dòng có chiều cao kéo giãn được (không kèm tiêu đề/icon).
+#[allow(clippy::too_many_arguments)]
 fn resizable_text_box(
     ui: &mut egui::Ui,
     heights: &mut std::collections::HashMap<String, f32>,
@@ -337,14 +500,19 @@ fn resizable_text_box(
         .desired_width(width)
         .desired_rows(1)
         .margin(egui::vec2(10.0, 8.0));
-    if !hint.is_empty() { edit = edit.hint_text(hint); }
-    if monospace { edit = edit.font(egui::TextStyle::Monospace); }
+    if !hint.is_empty() {
+        edit = edit.hint_text(hint);
+    }
+    if monospace {
+        edit = edit.font(egui::TextStyle::Monospace);
+    }
     let resp = ui.add_sized(egui::vec2(width, h), edit);
     editor_resize_handle(ui, resp.rect, heights, key, h, min_h);
 }
 
 /// Ô lựa chọn/ý nằm trong một hàng form: nội dung kéo giãn chiều cao +
 /// icon bung toàn màn hình ngay bên phải ô. `width` gồm cả icon.
+#[allow(clippy::too_many_arguments)]
 fn resizable_inline_editor(
     ui: &mut egui::Ui,
     heights: &mut std::collections::HashMap<String, f32>,
@@ -361,8 +529,9 @@ fn resizable_inline_editor(
         |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let box_w = (width - 40.0).max(60.0);
-            resizable_text_box(ui, heights, key, text, box_w,
-                CONTROL_H, CONTROL_H, false, hint);
+            resizable_text_box(
+                ui, heights, key, text, box_w, CONTROL_H, CONTROL_H, false, hint,
+            );
             if icon_button(ui, "expand", "Bung toàn màn hình để soạn").clicked() {
                 *expanded = Some(target);
             }
@@ -372,6 +541,7 @@ fn resizable_inline_editor(
 
 /// Ô soạn nhiều dòng kéo giãn chiều cao bằng tay nắm góc dưới-phải,
 /// kèm icon bung toàn màn hình ở hàng tiêu đề.
+#[allow(clippy::too_many_arguments)]
 fn resizable_editor(
     ui: &mut egui::Ui,
     heights: &mut std::collections::HashMap<String, f32>,
@@ -404,12 +574,9 @@ fn question_row(ui: &mut egui::Ui, index: usize, part: u8, excerpt: &str, select
     let text_w = (width - num_w - part_w - 24.0).max(60.0);
     let color = if selected { INDIGO_DARK } else { TEXT };
     let font = egui::FontId::proportional(14.5);
-    let galley = ui.painter().layout(
-        excerpt.to_owned(),
-        font.clone(),
-        color,
-        text_w,
-    );
+    let galley = ui
+        .painter()
+        .layout(excerpt.to_owned(), font.clone(), color, text_w);
     let height = (galley.size().y + 14.0).max(34.0);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
     let painter = ui.painter();
@@ -433,11 +600,16 @@ fn question_row(ui: &mut egui::Ui, index: usize, part: u8, excerpt: &str, select
         font,
         if selected { INDIGO_DARK } else { MUTED },
     );
-    painter.galley(egui::pos2(rect.left() + 10.0 + num_w + part_w, y), galley, color);
+    painter.galley(
+        egui::pos2(rect.left() + 10.0 + num_w + part_w, y),
+        galley,
+        color,
+    );
     response.clicked()
 }
 
 /// Vẽ một ô chữ trong bảng theo cột cố định: align 0=trái, 1=giữa, 2=phải.
+#[allow(clippy::too_many_arguments)]
 fn table_cell(
     painter: &egui::Painter,
     x: f32,
@@ -458,9 +630,9 @@ fn table_cell(
 
 /// Bỏ emoji/ký hiệu đầu chuỗi trạng thái khi hiển thị.
 fn clean_status(s: &str) -> &str {
-    s.trim_start_matches(|c: char| !c.is_alphanumeric()).trim_start()
+    s.trim_start_matches(|c: char| !c.is_alphanumeric())
+        .trim_start()
 }
-
 
 // ------------------------------------------------------------------ state
 
@@ -508,6 +680,10 @@ struct EssayDetail {
     file_path: Option<String>,
     #[serde(default)]
     file_error: Option<String>,
+    #[serde(default)]
+    file_sha256: Option<String>,
+    #[serde(default)]
+    file_size: Option<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -518,6 +694,8 @@ struct ResultRecord {
     score: Score,
     answers: Vec<Answer>,
     submitted_at_unix: u64,
+    #[serde(default)]
+    submission_id: String,
     #[serde(default)]
     essay_details: Vec<EssayDetail>,
 }
@@ -534,7 +712,9 @@ fn essay_kind_label(kind: EssayKind) -> &'static str {
     }
 }
 
-fn round2(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
+fn round2(x: f64) -> f64 {
+    (x * 100.0).round() / 100.0
+}
 
 /// Còn câu tự luận nào giáo viên chưa cho điểm không.
 fn essay_pending(details: &[EssayDetail]) -> bool {
@@ -543,10 +723,13 @@ fn essay_pending(details: &[EssayDetail]) -> bool {
 
 /// Tính lại điểm tự luận + tổng từ chi tiết từng câu.
 fn recompute_essay(rec: &mut ResultRecord) {
-    rec.score.essay = round2(rec.essay_details.iter()
-        .map(|d| d.awarded.unwrap_or(0.0)).sum());
-    rec.score.total = round2(
-        rec.score.part1 + rec.score.part2 + rec.score.part3 + rec.score.essay);
+    rec.score.essay = round2(
+        rec.essay_details
+            .iter()
+            .map(|d| d.awarded.unwrap_or(0.0))
+            .sum(),
+    );
+    rec.score.total = round2(rec.score.part1 + rec.score.part2 + rec.score.part3 + rec.score.essay);
 }
 
 /// Chữ hiện ở cột Điểm TL: còn câu chưa chấm thì "Chờ chấm" (dù đã chấm
@@ -593,13 +776,17 @@ fn archive_stamp_from_unix(unix_secs: u64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}{m:02}{d:02}-{:02}{:02}", secs / 3600, (secs % 3600) / 60)
+    format!(
+        "{y:04}{m:02}{d:02}-{:02}{:02}",
+        secs / 3600,
+        (secs % 3600) / 60
+    )
 }
 
-/// Đường dẫn lưu trữ khi kết thúc buổi thi, cạnh file exe:
+/// Đường dẫn lưu trữ khi kết thúc buổi thi trong thư mục dữ liệu Server:
 /// (luu-tru/results-<mốc>.json, luu-tru/bai-nop-<mốc>).
-fn archive_paths(exe_dir: &Path, stamp: &str) -> (PathBuf, PathBuf) {
-    let dir = exe_dir.join("luu-tru");
+fn archive_paths(base_dir: &Path, stamp: &str) -> (PathBuf, PathBuf) {
+    let dir = base_dir.join("luu-tru");
     (
         dir.join(format!("results-{stamp}.json")),
         dir.join(format!("bai-nop-{stamp}")),
@@ -613,7 +800,9 @@ fn unique_archive_path(path: &Path) -> PathBuf {
         return path.to_path_buf();
     }
     let parent = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned())
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
     let ext = path.extension().map(|s| s.to_string_lossy().into_owned());
     for n in 2..1000 {
@@ -638,69 +827,80 @@ fn is_tmp_file_name(name: &str) -> bool {
 
 const MAX_SUBMIT_FILE: usize = 20 * 1024 * 1024;
 
-/// Giải mã base64 chuẩn (không thêm thư viện ngoài).
-fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
-    fn val(c: u8) -> Result<u32, String> {
-        match c {
-            b'A'..=b'Z' => Ok((c - b'A') as u32),
-            b'a'..=b'z' => Ok((c - b'a' + 26) as u32),
-            b'0'..=b'9' => Ok((c - b'0' + 52) as u32),
-            b'+' => Ok(62),
-            b'/' => Ok(63),
-            _ => Err("Dữ liệu base64 không hợp lệ.".into()),
-        }
-    }
-    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if bytes.is_empty() || bytes.len() % 4 != 0 {
-        return Err("Dữ liệu base64 không hợp lệ.".into());
-    }
-    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for chunk in bytes.chunks(4) {
-        let pad = chunk.iter().filter(|&&c| c == b'=').count();
-        if pad > 2 { return Err("Dữ liệu base64 không hợp lệ.".into()); }
-        let mut n: u32 = 0;
-        for (i, &c) in chunk.iter().enumerate() {
-            let v = if c == b'=' { 0 } else { val(c)? };
-            n |= v << (18 - 6 * i);
-        }
-        out.push((n >> 16) as u8);
-        if pad < 2 { out.push((n >> 8) as u8); }
-        if pad < 1 { out.push(n as u8); }
-    }
-    Ok(out)
-}
-
-/// Tên file an toàn: bỏ mọi thành phần đường dẫn, ký tự lạ thành '_'.
+/// Tên file hiển thị an toàn: bỏ mọi thành phần đường dẫn, ký tự lạ thành '_'.
+/// Chỉ để hiển thị; tên thật trên đĩa do Server sinh.
 fn sanitize_file_name(raw: &str) -> String {
     let base = raw.rsplit(['/', '\\']).next().unwrap_or("bai-nop");
-    let mut name: String = base.chars()
-        .map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') { c } else { '_' })
+    let mut name: String = base
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     name = name.trim().trim_start_matches('.').to_string();
-    if name.is_empty() { name = "bai-nop".into(); }
+    if name.is_empty() {
+        name = "bai-nop".into();
+    }
     if name.chars().count() > 120 {
         name = name.chars().take(120).collect();
     }
     name
 }
 
-fn bai_nop_dir(stt: &str) -> PathBuf {
-    let safe_stt: String = stt.chars()
-        .map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' })
+fn safe_stt(stt: &str) -> String {
+    let v: String = stt
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
-    std::env::current_exe().ok()
-        .and_then(|p| p.parent().map(|d| d.join("bai-nop").join(&safe_stt)))
-        .unwrap_or_else(|| PathBuf::from("bai-nop").join(&safe_stt))
+    if v.is_empty() {
+        "hs".into()
+    } else {
+        v
+    }
 }
 
-/// Nếu answer dạng FILE:<tên>:<base64> thì giải mã, lưu vào bai-nop/<STT>/.
-/// Trả (tên file, đường dẫn) hoặc lỗi để hiển thị cho giáo viên.
-fn save_submitted_file(stt: &str, answer: &str) -> Result<Option<(String, String)>, String> {
-    let Some(rest) = answer.strip_prefix("FILE:") else { return Ok(None) };
+fn bai_nop_dir(stt: &str) -> PathBuf {
+    bai_nop_root().join(safe_stt(stt))
+}
+
+struct SavedFile {
+    display_name: String,
+    path: String,
+    sha256: String,
+    size: u64,
+}
+
+/// Lưu file nộp kèm sau khi kiểm tra whitelist đuôi + cấu trúc Office.
+/// Tên thật do Server sinh (STT-câu-ngẫu nhiên.đuôi), ghi bằng create_new
+/// nên không bao giờ ghi đè file cũ và không dùng tên từ mạng làm đường dẫn.
+fn save_submitted_file(
+    stt: &str,
+    question_id: usize,
+    kind: EssayKind,
+    answer: &str,
+) -> Result<Option<SavedFile>, String> {
+    let Some(rest) = answer.strip_prefix("FILE:") else {
+        return Ok(None);
+    };
+    if !kind.is_file() {
+        return Err("Câu này không nhận file nộp kèm.".into());
+    }
     let Some((raw_name, b64)) = rest.split_once(':') else {
         return Err("Định dạng file nộp không hợp lệ.".into());
     };
-    // Giới hạn trước khi giải mã: base64 phình ~4/3.
+    if b64.is_empty() {
+        return Ok(None);
+    }
     if b64.len() > (MAX_SUBMIT_FILE / 3 + 2) * 4 {
         return Err("File nộp vượt quá 20MB.".into());
     }
@@ -708,12 +908,39 @@ fn save_submitted_file(stt: &str, answer: &str) -> Result<Option<(String, String
     if data.len() > MAX_SUBMIT_FILE {
         return Err("File nộp vượt quá 20MB.".into());
     }
-    let name = sanitize_file_name(raw_name);
+    let ext = validate_office_file(kind, raw_name, &data)?;
     let dir = bai_nop_dir(stt);
     std::fs::create_dir_all(&dir).map_err(|e| format!("Không tạo được thư mục bai-nop: {e}"))?;
-    let path = dir.join(&name);
-    std::fs::write(&path, &data).map_err(|e| format!("Không lưu được file nộp: {e}"))?;
-    Ok(Some((name, path.display().to_string())))
+    let sha256 = sha256_hex(&data);
+    for _ in 0..16 {
+        let name = format!(
+            "{}-q{}-{}.{}",
+            safe_stt(stt),
+            question_id,
+            random_hex(6),
+            ext
+        );
+        let path = dir.join(&name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                f.write_all(&data)
+                    .map_err(|e| format!("Không lưu được file nộp: {e}"))?;
+                return Ok(Some(SavedFile {
+                    display_name: sanitize_file_name(raw_name),
+                    path: path.display().to_string(),
+                    sha256,
+                    size: data.len() as u64,
+                }));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Không lưu được file nộp: {e}")),
+        }
+    }
+    Err("Không tạo được tên file nộp duy nhất.".into())
 }
 
 /// Mở file bằng ứng dụng mặc định của hệ điều hành.
@@ -747,7 +974,6 @@ struct SentPaper {
     start_at_unix: u64,
 }
 
-#[derive(Default)]
 struct Shared {
     /// Khóa theo STT viết thường; báo danh lại cùng STT cập nhật dòng cũ.
     students: BTreeMap<String, Student>,
@@ -769,6 +995,67 @@ struct Shared {
     clean_sent: usize,
     clean_acked: usize,
     clean_pending: HashSet<u64>,
+    /// STT -> submission_id đã khóa (nộp một lần). Gửi lại cùng id được
+    /// trả lại kết quả cũ; id khác bị từ chối trừ khi giáo viên mở lại.
+    submitted: HashMap<String, String>,
+    /// STT giáo viên đã mở lại cho nộp lại (bỏ qua hạn + khóa một lần).
+    reopened: HashSet<String>,
+    /// Thời điểm giáo viên bấm Thu bài (rút ngắn hạn nộp).
+    collect_at_unix: Option<u64>,
+    /// Ân hạn nộp sau hạn/thu bài, giây (giáo viên cấu hình, mặc định 60).
+    grace_secs: u64,
+    /// Đề đang thi + mốc bắt đầu để phát đề cho học sinh vào muộn
+    /// sau khi giáo viên mở khóa phòng duyệt bổ sung.
+    current_exam: Option<Exam>,
+    exam_start_unix: u64,
+    exam_duration_secs: u64,
+    /// Mật khẩu xem đáp án của đề đang thi và trạng thái kết thúc buổi.
+    answer_password: String,
+    session_ended: bool,
+    /// Key giữ lại sau khi kết thúc để trả đáp án khi đúng mật khẩu.
+    review_keys: HashMap<String, BTreeMap<usize, Question>>,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Shared {
+            students: BTreeMap::new(),
+            senders: HashMap::new(),
+            keys: HashMap::new(),
+            papers: HashMap::new(),
+            results: Vec::new(),
+            room_locked: false,
+            clean_sent: 0,
+            clean_acked: 0,
+            clean_pending: HashSet::new(),
+            submitted: HashMap::new(),
+            reopened: HashSet::new(),
+            collect_at_unix: None,
+            grace_secs: 60,
+            current_exam: None,
+            exam_start_unix: 0,
+            exam_duration_secs: 0,
+            answer_password: String::new(),
+            session_ended: false,
+            review_keys: HashMap::new(),
+        }
+    }
+}
+
+/// Ghi nhật ký kiểm toán (mở lại bài, nộp muộn bị từ chối...) vào
+/// audit.log trong thư mục dữ liệu Server.
+fn append_audit(message: &str) {
+    let dir = server_data_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("audit.log"))
+    {
+        let _ = writeln!(f, "{} {}", now_unix(), message);
+    }
 }
 
 /// Trạng thái đợt dọn file rác gần nhất, để giao diện hiển thị
@@ -783,7 +1070,10 @@ struct CleanTempStatus {
 /// Chuẩn hóa họ tên để so khớp khi kết nối lại vào phòng đã khóa:
 /// bỏ khoảng trắng thừa, không phân biệt hoa thường.
 fn normalize_name(name: &str) -> String {
-    name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 /// Quyết định cho vào phòng khi Hello: phòng mở thì ai có mã phòng cũng vào;
@@ -811,7 +1101,7 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-/// Thư mục chứa file exe: results.json, bai-nop/ và luu-tru/ nằm ở đây.
+/// Thư mục chứa file exe (chỉ còn dùng để migration dữ liệu cũ).
 fn exe_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
@@ -819,17 +1109,62 @@ fn exe_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Thư mục dữ liệu Server: Linux ~/.local/share/TracnghiemLAN/Server,
+/// Windows %APPDATA%\TracnghiemLAN\Server. Không ghi vào thư mục cài đặt
+/// (Program Files) nên giáo viên chạy quyền thường vẫn lưu được kết quả.
+fn server_data_dir() -> PathBuf {
+    data_dir().join("Server")
+}
+
 fn results_path() -> PathBuf {
-    exe_dir().join("results.json")
+    server_data_dir().join("results.json")
 }
 
 fn bai_nop_root() -> PathBuf {
-    exe_dir().join("bai-nop")
+    server_data_dir().join("bai-nop")
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let to = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_recursive(&entry.path(), &to)?;
+        } else if !to.exists() {
+            std::fs::copy(entry.path(), &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Migration một lần từ thư mục exe cũ sang thư mục dữ liệu mới:
+/// chỉ sao chép khi đích chưa có, không xóa dữ liệu cũ.
+fn migrate_legacy_from(legacy: &Path, dest: &Path) {
+    let _ = std::fs::create_dir_all(dest);
+    let legacy_results = legacy.join("results.json");
+    let dest_results = dest.join("results.json");
+    if legacy_results.is_file() && !dest_results.exists() {
+        let _ = std::fs::copy(&legacy_results, &dest_results);
+    }
+    for name in ["bai-nop", "luu-tru"] {
+        let src = legacy.join(name);
+        let dst = dest.join(name);
+        if src.is_dir() && !dst.exists() {
+            let _ = copy_dir_recursive(&src, &dst);
+        }
+    }
+}
+
+fn migrate_legacy_data() {
+    migrate_legacy_from(&exe_dir(), &server_data_dir());
 }
 
 /// Tổng dung lượng một file/thư mục (đệ quy), không theo symlink thư mục.
 fn path_size(path: &Path) -> u64 {
-    let Ok(meta) = std::fs::symlink_metadata(path) else { return 0 };
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
     if meta.is_file() {
         return meta.len();
     }
@@ -878,6 +1213,9 @@ fn collect_tmp_files(dirs: &[PathBuf], bank_dir: Option<&Path>) -> Vec<PathBuf> 
 /// Ghi results.json nguyên tử (file tạm + rename), gọi mỗi lần có bài nộp.
 fn save_results(records: &[ResultRecord]) -> std::io::Result<()> {
     let path = results_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
     let tmp = path.with_extension("json.tmp");
     let data = serde_json::to_string_pretty(records).unwrap_or_else(|_| "[]".into());
     {
@@ -889,6 +1227,7 @@ fn save_results(records: &[ResultRecord]) -> std::io::Result<()> {
 }
 
 fn load_results() -> Vec<ResultRecord> {
+    migrate_legacy_data();
     let path = results_path();
     std::fs::read_to_string(&path)
         .ok()
@@ -903,7 +1242,8 @@ fn data_dir() -> PathBuf {
     } else {
         std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share"))
     };
-    base.unwrap_or_else(std::env::temp_dir).join("TracnghiemLAN")
+    base.unwrap_or_else(std::env::temp_dir)
+        .join("TracnghiemLAN")
 }
 
 fn draft_path() -> PathBuf {
@@ -951,12 +1291,11 @@ fn save_bank_dir_config(dir: &Path) -> Result<(), String> {
     };
     let json = bank::merge_bank_dir_config(existing.as_deref(), dir)?;
     let data = data_dir();
-    std::fs::create_dir_all(&data)
-        .map_err(|e| format!("Không tạo được thư mục dữ liệu: {e}"))?;
+    std::fs::create_dir_all(&data).map_err(|e| format!("Không tạo được thư mục dữ liệu: {e}"))?;
     let tmp = path.with_extension("json.tmp");
     {
-        let mut f = std::fs::File::create(&tmp)
-            .map_err(|e| format!("Không ghi được config.json: {e}"))?;
+        let mut f =
+            std::fs::File::create(&tmp).map_err(|e| format!("Không ghi được config.json: {e}"))?;
         f.write_all(json.as_bytes())
             .and_then(|()| f.sync_all())
             .map_err(|e| format!("Không ghi được config.json: {e}"))?;
@@ -967,7 +1306,12 @@ fn save_bank_dir_config(dir: &Path) -> Result<(), String> {
 /// Giờ Việt Nam (UTC+7) dạng HH:MM:SS cho dòng trạng thái tự lưu.
 fn clock_hms_vn() -> String {
     let secs = (now_unix() + 7 * 3600) % 86400;
-    format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+    format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
 }
 
 // ------------------------------------------------------------------ network
@@ -982,14 +1326,26 @@ fn discovery_thread(key: [u8; 32], log: mpsc::Sender<String>) {
     };
     let _ = log.send(format!("📡 Đang nghe tìm phòng qua UDP {UDP_PORT}"));
     let mut buf = [0u8; 2048];
+    let mut seen: HashMap<std::net::IpAddr, Vec<Instant>> = HashMap::new();
     loop {
         let (n, addr) = match socket.recv_from(&mut buf) {
             Ok(v) => v,
             Err(_) => continue,
         };
+        // Giới hạn tần suất discovery theo IP: tối đa 30 lần/phút.
+        let now = Instant::now();
+        let hits = seen.entry(addr.ip()).or_default();
+        hits.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
+        if hits.len() >= 30 {
+            continue;
+        }
+        hits.push(now);
         let Ok(disc) = serde_json::from_slice::<Discover>(&buf[..n]) else {
             continue;
         };
+        if disc.nonce.len() > 128 || disc.proof.len() > 128 {
+            continue;
+        }
         // Chỉ trả lời khi proof đúng mã phòng; mã phòng không đi trên mạng.
         if disc.proof != discover_proof(&key, &disc.nonce) {
             continue;
@@ -1018,12 +1374,24 @@ fn tcp_thread(
         }
     };
     let _ = log.send(format!("🔌 Đang nghe học sinh kết nối TCP {TCP_PORT}"));
+    let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
+                // Trần kết nối đồng thời: chống mở hàng nghìn thread từ LAN.
+                if active.load(Ordering::SeqCst) >= 128 {
+                    let _ = log.send("⚠️ Từ chối kết nối mới: đã đạt trần 128 kết nối.".into());
+                    drop(stream);
+                    continue;
+                }
                 let conn_id = next_conn.fetch_add(1, Ordering::SeqCst);
                 let (key, shared, log) = (key, Arc::clone(&shared), log.clone());
-                std::thread::spawn(move || handle_client(stream, conn_id, key, shared, log));
+                let active = Arc::clone(&active);
+                active.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    handle_client(stream, conn_id, key, shared, log);
+                    active.fetch_sub(1, Ordering::SeqCst);
+                });
             }
             Err(e) => {
                 let _ = log.send(format!("⚠️ Lỗi chấp nhận kết nối: {e}"));
@@ -1044,21 +1412,30 @@ fn handle_client(
         .map(|a| a.ip().to_string())
         .unwrap_or_else(|_| "?".into());
     let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
 
-    // --- Handshake: frame đầu tiên dùng room_key trực tiếp, counter từ 1.
-    let hello = match read_frame(&mut stream).ok().and_then(|f| {
-        let counter = f.counter;
-        open(&key, &f, 0).map(|payload| (counter, payload))
-    }) {
+    // --- Handshake: frame đầu tiên dùng room_key, mã hóa AEAD, counter từ 1.
+    // Giới hạn frame trước xác thực rất nhỏ để chống cấp phát bộ nhớ.
+    let hello = match read_frame_limited(&mut stream, MAX_PREAUTH_FRAME)
+        .ok()
+        .and_then(|f| {
+            let counter = f.counter;
+            open(&key, &f, 0).map(|payload| (counter, payload))
+        }) {
         Some((counter, payload)) => match serde_json::from_str::<ClientMsg>(&payload) {
             Ok(ClientMsg::Hello { stt, name, class }) => (counter, stt, name, class),
             _ => {
-                let _ = log.send(format!("⚠️ {ip}: frame đầu tiên không phải Hello, đóng kết nối"));
+                let _ = log.send(format!(
+                    "⚠️ {ip}: frame đầu tiên không phải Hello, đóng kết nối"
+                ));
                 return;
             }
         },
         None => {
-            let _ = log.send(format!("⚠️ {ip}: handshake sai mã phòng/replay, đóng kết nối"));
+            let _ = log.send(format!(
+                "⚠️ {ip}: handshake sai mã phòng/replay, đóng kết nối"
+            ));
             return;
         }
     };
@@ -1066,10 +1443,20 @@ fn handle_client(
     let stt = stt.trim().to_string();
     let name = name.trim().to_string();
     let class = class.trim().to_string();
-    if stt.is_empty() {
-        let _ = log.send(format!("⚠️ {ip}: STT trống, đóng kết nối"));
+    if stt.is_empty()
+        || stt.chars().count() > 32
+        || name.is_empty()
+        || name.chars().count() > 100
+        || class.chars().count() > 32
+    {
+        let _ = log.send(format!(
+            "⚠️ {ip}: thông tin báo danh không hợp lệ, đóng kết nối"
+        ));
         return;
     }
+    // Sau handshake: ping của client mỗi 5 giây nên timeout đọc 180 giây
+    // đủ rộng cho mạng chập chờn mà không giữ thread vô hạn.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(180)));
     let skey = stt_key(&stt);
 
     // --- Kiểm tra khóa phòng + ghi danh trong cùng một lần giữ khóa, để
@@ -1113,7 +1500,11 @@ fn handle_client(
             "🟢 Sẵn sàng".to_string()
         };
         let score = sh.students.get(&skey).and_then(|s| s.score.clone());
-        let pending = sh.students.get(&skey).map(|s| s.essay_pending).unwrap_or(false);
+        let pending = sh
+            .students
+            .get(&skey)
+            .map(|s| s.essay_pending)
+            .unwrap_or(false);
         sh.students.insert(
             skey.clone(),
             Student {
@@ -1163,6 +1554,38 @@ fn handle_client(
                     start_at_unix: paper.start_at_unix,
                 });
                 let _ = log.send(format!("↩️ {stt} - {name} kết nối lại, đã gửi lại đề"));
+            } else if let Some(exam) = sh.current_exam.clone() {
+                // Học sinh vào muộn sau khi giáo viên mở khóa duyệt bổ sung:
+                // phát đề riêng, vẫn tính hạn từ mốc bắt đầu chung.
+                let deadline = submission_deadline(
+                    sh.exam_start_unix,
+                    sh.exam_duration_secs,
+                    sh.grace_secs,
+                    sh.collect_at_unix,
+                );
+                if now_unix() <= deadline && !sh.session_ended {
+                    let seed: u64 = rand::random();
+                    let (questions, key) = make_paper(&exam, seed);
+                    let (dur, start) = (sh.exam_duration_secs, sh.exam_start_unix);
+                    sh.keys.insert(skey.clone(), key);
+                    sh.papers.insert(
+                        skey.clone(),
+                        SentPaper {
+                            questions: questions.clone(),
+                            duration_secs: dur,
+                            start_at_unix: start,
+                        },
+                    );
+                    if let Some(st) = sh.students.get_mut(&skey) {
+                        st.status = "🚀 Đang làm bài".into();
+                    }
+                    let _ = tx.send(ServerMsg::Exam {
+                        questions,
+                        duration_secs: dur,
+                        start_at_unix: start,
+                    });
+                    let _ = log.send(format!("🚀 {stt} - {name} vào muộn, đã phát đề bổ sung"));
+                }
             }
         }
     }
@@ -1189,13 +1612,11 @@ fn handle_client(
     });
 
     // --- Vòng đọc frame của client (session_key, chống replay).
-    loop {
-        let frame = match read_frame(&mut stream) {
-            Ok(f) => f,
-            Err(_) => break,
-        };
+    while let Ok(frame) = read_frame(&mut stream) {
         let Some(payload) = open(&sess_key, &frame, last_counter) else {
-            let _ = log.send(format!("⚠️ {stt} ({ip}): frame sai HMAC/replay, đóng kết nối"));
+            let _ = log.send(format!(
+                "⚠️ {stt} ({ip}): frame sai HMAC/replay, đóng kết nối"
+            ));
             break;
         };
         last_counter = frame.counter;
@@ -1214,9 +1635,26 @@ fn handle_client(
             ClientMsg::Hello { .. } => {
                 touch(&shared, &skey, conn_id);
             }
-            ClientMsg::Submit { answers } => {
+            ClientMsg::Submit {
+                submission_id,
+                answers,
+            } => {
                 touch(&shared, &skey, conn_id);
-                handle_submit(&shared, &log, &tx, &skey, &stt, &name, &class, answers);
+                handle_submit(
+                    &shared,
+                    &log,
+                    &tx,
+                    &skey,
+                    &stt,
+                    &name,
+                    &class,
+                    submission_id,
+                    answers,
+                );
+            }
+            ClientMsg::RequestAnswers { password } => {
+                touch(&shared, &skey, conn_id);
+                handle_request_answers(&shared, &log, &tx, &skey, &stt, &name, &password);
             }
             ClientMsg::Cleaned { removed } => {
                 touch(&shared, &skey, conn_id);
@@ -1290,6 +1728,50 @@ fn touch(shared: &Arc<Mutex<Shared>>, skey: &str, conn_id: u64) {
     }
 }
 
+fn handle_request_answers(
+    shared: &Arc<Mutex<Shared>>,
+    log: &mpsc::Sender<String>,
+    tx: &mpsc::Sender<ServerMsg>,
+    skey: &str,
+    stt: &str,
+    name: &str,
+    password: &str,
+) {
+    let reply = {
+        let sh = shared.lock().unwrap();
+        if !sh.session_ended {
+            Err("Chỉ xem được đáp án sau khi giáo viên kết thúc buổi thi.".to_string())
+        } else if sh.answer_password.is_empty() || password.trim() != sh.answer_password {
+            Err("Mật khẩu xem đáp án không đúng.".to_string())
+        } else if let Some(key) = sh.review_keys.get(skey).or_else(|| sh.keys.get(skey)) {
+            let mut items: Vec<AnswerKeyItem> = key
+                .values()
+                .filter(|q| q.kind != QuestionKind::Essay)
+                .map(|q| AnswerKeyItem {
+                    question_id: q.id,
+                    part: q.part,
+                    correct: q.correct.clone(),
+                })
+                .collect();
+            items.sort_by_key(|i| (i.part, i.question_id));
+            Ok(items)
+        } else {
+            Err("Không tìm thấy đề của học sinh này trong buổi thi vừa kết thúc.".to_string())
+        }
+    };
+    match reply {
+        Ok(items) => {
+            let _ = log.send(format!("🔑 {stt} - {name} đã xem đáp án sau buổi thi."));
+            append_audit(&format!("view-answers stt={stt} name={name}"));
+            let _ = tx.send(ServerMsg::Answers { items });
+        }
+        Err(message) => {
+            let _ = tx.send(ServerMsg::Error { message });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_submit(
     shared: &Arc<Mutex<Shared>>,
     log: &mpsc::Sender<String>,
@@ -1298,31 +1780,109 @@ fn handle_submit(
     stt: &str,
     name: &str,
     class: &str,
+    submission_id: String,
     answers: Vec<Answer>,
 ) {
-    let key = {
-        let sh = shared.lock().unwrap();
-        sh.keys.get(skey).cloned()
+    let submission_id = if submission_id.trim().is_empty() {
+        random_hex(16)
+    } else {
+        submission_id.trim().chars().take(64).collect::<String>()
     };
-    let Some(key) = key else {
-        let _ = tx.send(ServerMsg::Error {
-            message: "Máy chủ chưa phát đề cho STT này.".into(),
-        });
-        let _ = log.send(format!("⚠️ {stt} - {name} nộp bài nhưng chưa được phát đề"));
-        return;
+    // Kiểm tra + khóa bài trong cùng một lần giữ khóa: hạn nộp, nộp một
+    // lần, gửi trùng cùng submission_id, đáp án hợp lệ. Đặt chỗ submitted
+    // ngay tại đây để hai frame Submit song song không cùng lọt qua.
+    let prepared = {
+        let mut sh = shared.lock().unwrap();
+        let Some(key) = sh.keys.get(skey).cloned() else {
+            drop(sh);
+            let _ = tx.send(ServerMsg::Error {
+                message: "Máy chủ chưa phát đề cho STT này.".into(),
+            });
+            let _ = log.send(format!("⚠️ {stt} - {name} nộp bài nhưng chưa được phát đề"));
+            return;
+        };
+        if let Some(prev_id) = sh.submitted.get(skey).cloned() {
+            if prev_id == submission_id {
+                // Gửi lại do mất mạng: trả lại kết quả cũ, không chấm lại.
+                let score = sh
+                    .results
+                    .iter()
+                    .find(|r| stt_key(&r.stt) == skey)
+                    .map(|r| r.score.clone());
+                drop(sh);
+                if let Some(score) = score {
+                    let _ = tx.send(ServerMsg::Result { score });
+                } else {
+                    let _ = tx.send(ServerMsg::Error {
+                        message: "Bài đã được ghi nhận, đang chấm. Hãy chờ kết quả.".into(),
+                    });
+                }
+                return;
+            }
+            if !sh.reopened.contains(skey) {
+                drop(sh);
+                let _ = tx.send(ServerMsg::Error {
+                    message: "Bài đã nộp và đã khóa. Liên hệ giáo viên nếu cần mở lại.".into(),
+                });
+                let _ = log.send(format!("⛔ {stt} - {name} nộp lại nhưng bài đã khóa"));
+                append_audit(&format!("resubmit-rejected stt={stt} name={name}"));
+                return;
+            }
+        }
+        let reopened = sh.reopened.contains(skey);
+        if !reopened {
+            if let Some(paper) = sh.papers.get(skey) {
+                let deadline = submission_deadline(
+                    paper.start_at_unix,
+                    paper.duration_secs,
+                    sh.grace_secs,
+                    sh.collect_at_unix,
+                );
+                if now_unix() > deadline {
+                    drop(sh);
+                    let _ = tx.send(ServerMsg::Error {
+                        message: "Đã quá hạn nộp bài (kể cả thời gian ân hạn). Liên hệ giáo viên."
+                            .into(),
+                    });
+                    let _ = log.send(format!("⛔ {stt} - {name} nộp muộn quá hạn, đã từ chối"));
+                    append_audit(&format!("late-submit-rejected stt={stt} name={name}"));
+                    return;
+                }
+            }
+        }
+        let answers = match sanitize_answers(&key, &answers) {
+            Ok(a) => a,
+            Err(message) => {
+                drop(sh);
+                let _ = tx.send(ServerMsg::Error {
+                    message: message.clone(),
+                });
+                let _ = log.send(format!(
+                    "⚠️ {stt} - {name} nộp đáp án không hợp lệ: {message}"
+                ));
+                return;
+            }
+        };
+        sh.submitted.insert(skey.to_string(), submission_id.clone());
+        sh.reopened.remove(skey);
+        (key, answers)
     };
-    // Chấm ở thread riêng: chạy bộ test Python/C++ có thể mất vài giây,
-    // không chặn vòng đọc mạng của các máy khác.
+    let (key, answers) = prepared;
+    // Chấm ở thread riêng: chạy bộ test Python/C++ trong sandbox có thể
+    // mất vài giây, không chặn vòng đọc mạng của các máy khác.
     let (shared, log, tx) = (Arc::clone(shared), log.clone(), tx.clone());
-    let (skey, stt, name, class) =
-        (skey.to_string(), stt.to_string(), name.to_string(), class.to_string());
+    let (skey, stt, name, class) = (
+        skey.to_string(),
+        stt.to_string(),
+        name.to_string(),
+        class.to_string(),
+    );
     std::thread::spawn(move || {
-        // Server tự chấm trắc nghiệm/Đúng-Sai/trả lời ngắn bằng key tại server.
         let mut sc = score(&key, &answers);
-        // Chi tiết từng câu tự luận: chạy bộ test / lưu file nộp kèm.
         let mut essay_details = Vec::new();
         for q in key.values().filter(|q| q.kind == QuestionKind::Essay) {
-            let raw = answers.iter()
+            let raw = answers
+                .iter()
                 .find(|a| a.question_id == q.id)
                 .and_then(|a| a.values.first().cloned())
                 .unwrap_or_default();
@@ -1338,33 +1898,44 @@ fn handle_submit(
                 file_name: None,
                 file_path: None,
                 file_error: None,
+                file_sha256: None,
+                file_size: None,
             };
             if q.essay_kind.is_code() && !q.tests.is_empty() {
-                // Bộ test chỉ chỉ ra lỗi ở đâu; điểm gợi ý để tham khảo,
-                // giáo viên tự cho điểm chốt trong bảng chấm.
+                // Chỉ chạy trong sandbox; không sandbox thì run_tests từ chối.
                 detail.tests = run_tests(q, &raw);
-                detail.suggested = Some(essay_test_score(q, &detail.tests));
+                let ran = detail.tests.iter().any(|t| {
+                    t.passed
+                        || t.error
+                            .as_deref()
+                            .map(|e| !e.contains("sandbox"))
+                            .unwrap_or(false)
+                });
+                detail.suggested = if ran {
+                    Some(essay_test_score(q, &detail.tests))
+                } else {
+                    None
+                };
             }
             if q.essay_kind.is_file() || raw.starts_with("FILE:") {
-                match save_submitted_file(&stt, &raw) {
-                    Ok(Some((fname, fpath))) => {
+                match save_submitted_file(&stt, q.id, q.essay_kind, &raw) {
+                    Ok(Some(saved)) => {
                         detail.answer = String::new();
-                        detail.file_name = Some(fname);
-                        detail.file_path = Some(fpath);
+                        detail.file_name = Some(saved.display_name);
+                        detail.file_path = Some(saved.path);
+                        detail.file_sha256 = Some(saved.sha256);
+                        detail.file_size = Some(saved.size);
                     }
                     Ok(None) => {
-                        detail.file_error =
-                            Some("Học sinh chưa nộp file cho câu này.".into());
+                        detail.file_error = Some("Học sinh chưa nộp file cho câu này.".into());
                     }
                     Err(e) => detail.file_error = Some(e),
                 }
             }
             essay_details.push(detail);
         }
-        // Tự luận chờ giáo viên chấm: chưa cộng vào tổng.
         let pending = essay_pending(&essay_details);
-        sc.essay = round2(essay_details.iter()
-            .map(|d| d.awarded.unwrap_or(0.0)).sum());
+        sc.essay = round2(essay_details.iter().map(|d| d.awarded.unwrap_or(0.0)).sum());
         sc.total = round2(sc.part1 + sc.part2 + sc.part3 + sc.essay);
 
         let records = {
@@ -1376,9 +1947,10 @@ fn handle_submit(
                 score: sc.clone(),
                 answers,
                 submitted_at_unix: now_unix(),
+                submission_id: submission_id.clone(),
                 essay_details,
             };
-            // Nộp lại cùng STT: thay bản ghi cũ.
+            // Bản ghi mới thay bản cũ chỉ khi giáo viên đã mở lại bài.
             sh.results.retain(|r| stt_key(&r.stt) != skey);
             sh.results.push(record);
             if let Some(s) = sh.students.get_mut(&skey) {
@@ -1403,6 +1975,10 @@ fn handle_submit(
                 let _ = log.send(format!("❌ Không ghi được results.json: {e}"));
             }
         }
+        append_audit(&format!(
+            "submit stt={stt} name={name} total={:.2}",
+            sc.total
+        ));
         let _ = tx.send(ServerMsg::Result { score: sc });
     });
 }
@@ -1479,6 +2055,7 @@ struct EndSessionDialog {
 struct ServerApp {
     room_code: String,
     duration_min: u64,
+    grace_secs: u64,
     exam: Option<Exam>,
     exam_path: String,
     room_open: bool,
@@ -1568,10 +2145,15 @@ fn normalize_question(q: &mut Question) {
         QuestionKind::Single => {
             q.choices.resize(4, String::new());
             q.choices.truncate(4);
-            if !matches!(q.correct.first().map(|s| s.as_str()), Some("A" | "B" | "C" | "D")) {
+            if !matches!(
+                q.correct.first().map(|s| s.as_str()),
+                Some("A" | "B" | "C" | "D")
+            ) {
                 q.correct = vec!["A".into()];
             }
-            if q.points <= 0.0 { q.points = 0.25; }
+            if q.points <= 0.0 {
+                q.points = 0.25;
+            }
         }
         QuestionKind::TrueFalse => {
             q.choices.resize(4, String::new());
@@ -1579,7 +2161,9 @@ fn normalize_question(q: &mut Question) {
             q.correct.resize(4, "S".into());
             q.correct.truncate(4);
             for c in &mut q.correct {
-                if c != "Đ" && c != "S" { *c = "S".into(); }
+                if c != "Đ" && c != "S" {
+                    *c = "S".into();
+                }
             }
             q.part_points.resize(4, 0.0);
             q.part_points.truncate(4);
@@ -1588,11 +2172,17 @@ fn normalize_question(q: &mut Question) {
             }
         }
         QuestionKind::Short => {
-            if q.correct.is_empty() { q.correct = vec![String::new()]; }
-            if q.points <= 0.0 { q.points = 0.5; }
+            if q.correct.is_empty() {
+                q.correct = vec![String::new()];
+            }
+            if q.points <= 0.0 {
+                q.points = 0.5;
+            }
         }
         QuestionKind::Essay => {
-            if q.essay_points <= 0.0 { q.essay_points = 1.0; }
+            if q.essay_points <= 0.0 {
+                q.essay_points = 1.0;
+            }
         }
     }
 }
@@ -1621,17 +2211,28 @@ fn new_question(part: u8, section: &str) -> Question {
 fn max_scores(exam: &Exam) -> [f64; 4] {
     let mut groups: BTreeMap<String, Vec<&Question>> = BTreeMap::new();
     for q in &exam.questions {
-        groups.entry(format!("{}::{}", q.part, q.section)).or_default().push(q);
+        groups
+            .entry(format!("{}::{}", q.part, q.section))
+            .or_default()
+            .push(q);
     }
     let mut totals = [0.0f64; 4];
     for (key, qs) in groups {
-        let n = exam.pick.get(&key).copied().unwrap_or(qs.len()).min(qs.len());
+        let n = exam
+            .pick
+            .get(&key)
+            .copied()
+            .unwrap_or(qs.len())
+            .min(qs.len());
         // Điểm tối đa: lấy n câu điểm cao nhất trong bài.
-        let mut pts: Vec<f64> = qs.iter().map(|q| match q.kind {
-            QuestionKind::TrueFalse => q.part_points.last().copied().unwrap_or(0.0),
-            QuestionKind::Essay => q.essay_points,
-            _ => q.points,
-        }).collect();
+        let mut pts: Vec<f64> = qs
+            .iter()
+            .map(|q| match q.kind {
+                QuestionKind::TrueFalse => q.part_points.last().copied().unwrap_or(0.0),
+                QuestionKind::Essay => q.essay_points,
+                _ => q.points,
+            })
+            .collect();
         pts.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
         if let Some(first) = qs.first() {
             if (1..=4).contains(&first.part) {
@@ -1646,23 +2247,41 @@ fn max_scores(exam: &Exam) -> [f64; 4] {
 /// tự luận khác nhau để test tính năng: Viết trình bày / Python / HTML /
 /// Nộp file Excel. Mỗi đề đủ Phần 1–4; Phần 3 có câu Linh hoạt và Nghiêm ngặt.
 fn demo_exams() -> Vec<Exam> {
-    fn q(id: usize, part: u8, section: &str, text: &str, choices: &[&str],
-         correct: &[&str], points: f64) -> Question {
+    fn q(
+        id: usize,
+        part: u8,
+        section: &str,
+        text: &str,
+        choices: &[&str],
+        correct: &[&str],
+        points: f64,
+    ) -> Question {
         Question {
-            id, part, section: section.into(), kind: kind_of(part),
+            id,
+            part,
+            section: section.into(),
+            kind: kind_of(part),
             text: text.into(),
             choices: choices.iter().map(|s| s.to_string()).collect(),
             correct: correct.iter().map(|s| s.to_string()).collect(),
             points,
-            part_points: if part == 2 { vec![0.25, 0.5, 0.75, 1.0] } else { Vec::new() },
-                short_mode: ShortMode::Flexible,
+            part_points: if part == 2 {
+                vec![0.25, 0.5, 0.75, 1.0]
+            } else {
+                Vec::new()
+            },
+            short_mode: ShortMode::Flexible,
             essay_kind: EssayKind::Text,
             tests: Vec::new(),
             essay_points: if part == 4 { 1.0 } else { 0.0 },
         }
     }
-    fn exam(mut questions: Vec<Question>, essay_kind: EssayKind,
-            strict_id: usize, tests: Vec<TestCase>) -> Exam {
+    fn exam(
+        mut questions: Vec<Question>,
+        essay_kind: EssayKind,
+        strict_id: usize,
+        tests: Vec<TestCase>,
+    ) -> Exam {
         for qq in &mut questions {
             if qq.id == strict_id {
                 qq.short_mode = ShortMode::Strict;
@@ -1676,8 +2295,12 @@ fn demo_exams() -> Vec<Exam> {
                 }
             }
         }
-        Exam { questions, answer_password: "1234".into(),
-               pick: BTreeMap::new(), warnings: Vec::new() }
+        Exam {
+            questions,
+            answer_password: "1234".into(),
+            pick: BTreeMap::new(),
+            warnings: Vec::new(),
+        }
     }
 
     // ---- Đề 1: Phần cứng — tự luận Viết trình bày
@@ -1817,8 +2440,7 @@ const DEMO_EXAM_LABELS: [&str; 4] = [
 /// cột Điểm TL vẫn "Chờ chấm" khi còn câu chưa chấm.
 fn demo_essay_details(exam_idx: usize, i: usize) -> Vec<EssayDetail> {
     let exam = &demo_exams()[exam_idx];
-    let essay_qs: Vec<&Question> =
-        exam.questions.iter().filter(|q| q.part == 4).collect();
+    let essay_qs: Vec<&Question> = exam.questions.iter().filter(|q| q.part == 4).collect();
     let awarded1 = if i % 2 == 1 {
         Some([0.75, 1.0, 0.5, 0.75, 0.5, 1.0, 0.75, 0.5, 0.75][(i / 2) % 9])
     } else {
@@ -1846,6 +2468,8 @@ fn demo_essay_details(exam_idx: usize, i: usize) -> Vec<EssayDetail> {
             file_name: None,
             file_path: None,
             file_error: None,
+            file_sha256: None,
+            file_size: None,
         })
         .collect();
     match exam_idx {
@@ -1857,7 +2481,9 @@ fn demo_essay_details(exam_idx: usize, i: usize) -> Vec<EssayDetail> {
             if i == 0 {
                 // Bài mẫu có lỗi: range(1, n) quên cộng số n nên cả 3 test rớt,
                 // để giáo viên thấy bộ test báo lỗi ở đâu rồi tự cho điểm.
-                details[0].answer = "n = int(input())\ns = 0\nfor i in range(1, n):\n    s = s + i\nprint(s)".into();
+                details[0].answer =
+                    "n = int(input())\ns = 0\nfor i in range(1, n):\n    s = s + i\nprint(s)"
+                        .into();
                 details[0].suggested = Some(0.0);
                 details[0].tests = vec![
                     TestResult { passed: false, input: "5".into(), expected: "15".into(),
@@ -1871,25 +2497,52 @@ fn demo_essay_details(exam_idx: usize, i: usize) -> Vec<EssayDetail> {
                         error: Some("Kết quả sai: mong đợi 55 nhưng chương trình in ra 45 (thiếu cộng số n).".into()) },
                 ];
             } else {
-                details[0].answer = "n = int(input())\ns = 0\nfor i in range(1, n + 1):\n    s = s + i\nprint(s)".into();
+                details[0].answer =
+                    "n = int(input())\ns = 0\nfor i in range(1, n + 1):\n    s = s + i\nprint(s)"
+                        .into();
                 details[0].suggested = Some(1.0);
                 details[0].tests = vec![
-                    TestResult { passed: true, input: "5".into(), expected: "15".into(),
-                        actual: "15".into(), error: None },
-                    TestResult { passed: true, input: "1".into(), expected: "1".into(),
-                        actual: "1".into(), error: None },
-                    TestResult { passed: true, input: "10".into(), expected: "55".into(),
-                        actual: "55".into(), error: None },
+                    TestResult {
+                        passed: true,
+                        input: "5".into(),
+                        expected: "15".into(),
+                        actual: "15".into(),
+                        error: None,
+                    },
+                    TestResult {
+                        passed: true,
+                        input: "1".into(),
+                        expected: "1".into(),
+                        actual: "1".into(),
+                        error: None,
+                    },
+                    TestResult {
+                        passed: true,
+                        input: "10".into(),
+                        expected: "55".into(),
+                        actual: "55".into(),
+                        error: None,
+                    },
                 ];
             }
             details[1].answer =
                 "n = int(input())\nfor i in range(2, n + 1, 2):\n    print(i, end=' ')".into();
             details[1].suggested = Some(1.0);
             details[1].tests = vec![
-                TestResult { passed: true, input: "7".into(), expected: "2 4 6".into(),
-                    actual: "2 4 6".into(), error: None },
-                TestResult { passed: true, input: "10".into(), expected: "2 4 6 8 10".into(),
-                    actual: "2 4 6 8 10".into(), error: None },
+                TestResult {
+                    passed: true,
+                    input: "7".into(),
+                    expected: "2 4 6".into(),
+                    actual: "2 4 6".into(),
+                    error: None,
+                },
+                TestResult {
+                    passed: true,
+                    input: "10".into(),
+                    expected: "2 4 6 8 10".into(),
+                    actual: "2 4 6 8 10".into(),
+                    error: None,
+                },
             ];
         }
         2 => {
@@ -1935,7 +2588,11 @@ fn demo_answers(exam: &Exam, details: &[EssayDetail], i: usize) -> Vec<Answer> {
                     .enumerate()
                     .map(|(j, want)| {
                         if wrong && j == i % 4 {
-                            if want == "Đ" { "S".to_string() } else { "Đ".to_string() }
+                            if want == "Đ" {
+                                "S".to_string()
+                            } else {
+                                "Đ".to_string()
+                            }
                         } else {
                             want.clone()
                         }
@@ -1949,17 +2606,18 @@ fn demo_answers(exam: &Exam, details: &[EssayDetail], i: usize) -> Vec<Answer> {
                         vec![want.split('|').next().unwrap_or("").trim().to_string()]
                     }
                 }
-                QuestionKind::Essay => {
-                    match details.iter().find(|d| d.question_id == q.id) {
-                        Some(d) if d.file_name.is_some() => {
-                            vec![format!("FILE:{}", d.file_name.clone().unwrap())]
-                        }
-                        Some(d) => vec![d.answer.clone()],
-                        None => vec![String::new()],
+                QuestionKind::Essay => match details.iter().find(|d| d.question_id == q.id) {
+                    Some(d) if d.file_name.is_some() => {
+                        vec![format!("FILE:{}", d.file_name.clone().unwrap())]
                     }
-                }
+                    Some(d) => vec![d.answer.clone()],
+                    None => vec![String::new()],
+                },
             };
-            Answer { question_id: q.id, values }
+            Answer {
+                question_id: q.id,
+                values,
+            }
         })
         .collect()
 }
@@ -1968,9 +2626,22 @@ impl ServerApp {
     fn new() -> Self {
         let demo = std::env::var("TN_DEMO").map(|v| v == "1").unwrap_or(false);
         let (log_tx, log_rx) = mpsc::channel::<String>();
-        let mut shared = Shared::default();
         // Nạp kết quả đã lưu bền từ phiên trước vào bảng (demo dùng dữ liệu mẫu).
-        shared.results = if demo { Vec::new() } else { load_results() };
+        let mut shared = Shared {
+            results: if demo { Vec::new() } else { load_results() },
+            ..Default::default()
+        };
+        // Bài đã nộp từ lần chạy trước vẫn khóa (không nộp lại sau restart).
+        for r in &shared.results {
+            shared.submitted.insert(
+                stt_key(&r.stt),
+                if r.submission_id.is_empty() {
+                    "loaded".into()
+                } else {
+                    r.submission_id.clone()
+                },
+            );
+        }
         for r in &shared.results {
             shared.students.insert(
                 stt_key(&r.stt),
@@ -2000,6 +2671,7 @@ impl ServerApp {
         let mut app = Self {
             room_code: String::new(),
             duration_min: 45,
+            grace_secs: 60,
             exam: None,
             exam_path: String::new(),
             room_open: false,
@@ -2029,7 +2701,9 @@ impl ServerApp {
             bank_picker: None,
             save_bank_dialog: None,
             demo_open_bank_menu: demo
-                && std::env::var("TN_DEMO_BANK_MENU").map(|v| v == "1").unwrap_or(false),
+                && std::env::var("TN_DEMO_BANK_MENU")
+                    .map(|v| v == "1")
+                    .unwrap_or(false),
             view_student: None,
             grade_dialog: None,
             clean_data_dialog: None,
@@ -2057,17 +2731,24 @@ impl ServerApp {
         }
         if demo {
             app.setup_demo();
-            if std::env::var("TN_DEMO_TAB").map(|v| v == "editor").unwrap_or(false) {
+            if std::env::var("TN_DEMO_TAB")
+                .map(|v| v == "editor")
+                .unwrap_or(false)
+            {
                 app.tab = Tab::Editor;
             }
             // TN_DEMO_SELECT=<chỉ số câu 0-based>: chọn sẵn câu để chụp demo.
-            if let Some(i) = std::env::var("TN_DEMO_SELECT").ok()
+            if let Some(i) = std::env::var("TN_DEMO_SELECT")
+                .ok()
                 .and_then(|v| v.parse::<usize>().ok())
                 .filter(|&i| i < app.editor.questions.len())
             {
                 app.editor_selected = Some(i);
             }
-            if std::env::var("TN_DEMO_EXPAND").map(|v| v == "1").unwrap_or(false) {
+            if std::env::var("TN_DEMO_EXPAND")
+                .map(|v| v == "1")
+                .unwrap_or(false)
+            {
                 if let Some(i) = app.editor_selected {
                     app.expanded_editor = Some(ExpandTarget::QuestionText(i));
                 }
@@ -2075,12 +2756,19 @@ impl ServerApp {
             // TN_DEMO_BANK_PICKER=1: mở sẵn bảng chọn ngân hàng để chụp demo
             // (kèm TN_BANK_DIR=<thư mục mẫu>; TN_DEMO_TAB=editor nếu muốn
             // bảng chọn thuộc tab Soạn đề).
-            if std::env::var("TN_DEMO_BANK_PICKER").map(|v| v == "1").unwrap_or(false) {
-                let root = app.bank_tree.as_ref().map(|t| (**t).clone()).unwrap_or(BankNode {
-                    name: "Ngân hàng đề".into(),
-                    path: PathBuf::new(),
-                    children: Some(Vec::new()),
-                });
+            if std::env::var("TN_DEMO_BANK_PICKER")
+                .map(|v| v == "1")
+                .unwrap_or(false)
+            {
+                let root = app
+                    .bank_tree
+                    .as_ref()
+                    .map(|t| (**t).clone())
+                    .unwrap_or(BankNode {
+                        name: "Ngân hàng đề".into(),
+                        path: PathBuf::new(),
+                        children: Some(Vec::new()),
+                    });
                 app.bank_picker = Some(BankPicker {
                     target: if app.tab == Tab::Editor {
                         BankTarget::Editor
@@ -2095,18 +2783,31 @@ impl ServerApp {
             // TN_DEMO_GRADE=1 / TN_DEMO_VIEW=1 / TN_DEMO_CLEAN=1 /
             // TN_DEMO_END=1: mở sẵn bảng chấm / Xem bài / hộp thoại dọn dữ
             // liệu / Kết thúc buổi thi của STT 1 để chụp demo.
-            if std::env::var("TN_DEMO_GRADE").map(|v| v == "1").unwrap_or(false) {
+            if std::env::var("TN_DEMO_GRADE")
+                .map(|v| v == "1")
+                .unwrap_or(false)
+            {
                 app.open_grade_dialog(&stt_key("1"));
             }
-            if std::env::var("TN_DEMO_VIEW").map(|v| v == "1").unwrap_or(false) {
+            if std::env::var("TN_DEMO_VIEW")
+                .map(|v| v == "1")
+                .unwrap_or(false)
+            {
                 app.view_student = Some(stt_key("1"));
             }
-            if std::env::var("TN_DEMO_CLEAN").map(|v| v == "1").unwrap_or(false) {
+            if std::env::var("TN_DEMO_CLEAN")
+                .map(|v| v == "1")
+                .unwrap_or(false)
+            {
                 app.open_clean_data_dialog();
             }
-            if std::env::var("TN_DEMO_END").map(|v| v == "1").unwrap_or(false) {
-                app.end_session_dialog =
-                    Some(EndSessionDialog { clean_students: true });
+            if std::env::var("TN_DEMO_END")
+                .map(|v| v == "1")
+                .unwrap_or(false)
+            {
+                app.end_session_dialog = Some(EndSessionDialog {
+                    clean_students: true,
+                });
             }
         } else if let Some(mut draft) = load_draft() {
             if !draft.questions.is_empty() {
@@ -2116,8 +2817,7 @@ impl ServerApp {
                 let count = draft.questions.len();
                 app.editor_selected = Some(0);
                 app.editor = draft;
-                app.editor_messages =
-                    vec![format!("Đã khôi phục bản nháp đề ({count} câu).")];
+                app.editor_messages = vec![format!("Đã khôi phục bản nháp đề ({count} câu).")];
                 app.log(format!("📝 Đã khôi phục bản nháp đề ({count} câu)"));
             }
         }
@@ -2130,22 +2830,57 @@ impl ServerApp {
     /// chỉ để xem giao diện và test tính năng.
     fn setup_demo(&mut self) {
         let names = [
-            "Nguyễn Văn An", "Trần Thị Bích Ngọc", "Lê Hoàng Nam", "Phạm Thu Hằng",
-            "Hoàng Minh Tuấn", "Vũ Khánh Linh", "Đặng Quốc Bảo", "Bùi Ngọc Mai",
-            "Đỗ Thanh Tùng", "Hồ Phương Anh", "Ngô Đức Huy", "Dương Thảo Vy",
-            "Lý Gia Bảo", "Trịnh Mỹ Duyên", "Phan Văn Đức", "Đinh Quang Huy",
-            "Mai Thanh Trúc", "Chu Văn Khánh", "Tạ Ngọc Anh", "Lương Đức Long",
-            "Võ Thị Kim Chi", "Huỳnh Tấn Phát", "Nguyễn Ngọc Trâm", "Trần Quốc Việt",
-            "Lê Thị Hồng Nhung", "Phạm Đức Anh", "Hoàng Thảo Nguyên", "Vũ Minh Khang",
-            "Đặng Thu Trang", "Bùi Văn Nam",
+            "Nguyễn Văn An",
+            "Trần Thị Bích Ngọc",
+            "Lê Hoàng Nam",
+            "Phạm Thu Hằng",
+            "Hoàng Minh Tuấn",
+            "Vũ Khánh Linh",
+            "Đặng Quốc Bảo",
+            "Bùi Ngọc Mai",
+            "Đỗ Thanh Tùng",
+            "Hồ Phương Anh",
+            "Ngô Đức Huy",
+            "Dương Thảo Vy",
+            "Lý Gia Bảo",
+            "Trịnh Mỹ Duyên",
+            "Phan Văn Đức",
+            "Đinh Quang Huy",
+            "Mai Thanh Trúc",
+            "Chu Văn Khánh",
+            "Tạ Ngọc Anh",
+            "Lương Đức Long",
+            "Võ Thị Kim Chi",
+            "Huỳnh Tấn Phát",
+            "Nguyễn Ngọc Trâm",
+            "Trần Quốc Việt",
+            "Lê Thị Hồng Nhung",
+            "Phạm Đức Anh",
+            "Hoàng Thảo Nguyên",
+            "Vũ Minh Khang",
+            "Đặng Thu Trang",
+            "Bùi Văn Nam",
         ];
         // (phần 1, phần 2, phần 3) cho 18 học sinh đã nộp; điểm tối đa mỗi phần là 2.
         let scores = [
-            (2.0, 2.0, 2.0), (1.75, 1.75, 1.5), (1.5, 1.5, 2.0), (1.75, 1.25, 1.5),
-            (1.25, 1.5, 1.0), (1.5, 1.0, 1.5), (1.0, 1.25, 1.0), (1.25, 0.75, 1.5),
-            (0.75, 1.0, 0.5), (1.75, 2.0, 1.5), (1.5, 1.25, 1.75), (1.25, 1.0, 1.25),
-            (2.0, 1.5, 1.5), (1.0, 0.75, 1.0), (1.5, 1.75, 1.25), (0.75, 0.5, 0.75),
-            (1.25, 1.5, 1.5), (1.0, 1.0, 0.75),
+            (2.0, 2.0, 2.0),
+            (1.75, 1.75, 1.5),
+            (1.5, 1.5, 2.0),
+            (1.75, 1.25, 1.5),
+            (1.25, 1.5, 1.0),
+            (1.5, 1.0, 1.5),
+            (1.0, 1.25, 1.0),
+            (1.25, 0.75, 1.5),
+            (0.75, 1.0, 0.5),
+            (1.75, 2.0, 1.5),
+            (1.5, 1.25, 1.75),
+            (1.25, 1.0, 1.25),
+            (2.0, 1.5, 1.5),
+            (1.0, 0.75, 1.0),
+            (1.5, 1.75, 1.25),
+            (0.75, 0.5, 0.75),
+            (1.25, 1.5, 1.5),
+            (1.0, 1.0, 0.75),
         ];
         let mut sh = self.shared.lock().unwrap();
         for (i, name) in names.iter().enumerate() {
@@ -2153,10 +2888,17 @@ impl ServerApp {
             // 18 đã nộp (STT 1–18), 8 đang làm (19–26), 4 mất kết nối (27–30).
             let (status, connected, score) = if i < 18 {
                 let (p1, p2, p3) = scores[i];
-                ("📥 Đã nộp bài", true, Some(Score {
-                    part1: p1, part2: p2, part3: p3, essay: 0.0,
-                    total: p1 + p2 + p3,
-                }))
+                (
+                    "📥 Đã nộp bài",
+                    true,
+                    Some(Score {
+                        part1: p1,
+                        part2: p2,
+                        part3: p3,
+                        essay: 0.0,
+                        total: p1 + p2 + p3,
+                    }),
+                )
             } else if i < 26 {
                 ("✍️ Đang làm bài", true, None)
             } else {
@@ -2164,20 +2906,31 @@ impl ServerApp {
             };
             if let Some(sc) = &score {
                 sh.results.push(ResultRecord {
-                    stt: stt.clone(), name: name.to_string(), class: "10A1".into(),
+                    stt: stt.clone(),
+                    name: name.to_string(),
+                    class: "10A1".into(),
                     score: sc.clone(),
                     answers: Vec::new(),
                     submitted_at_unix: now_unix(),
+                    submission_id: String::new(),
                     essay_details: Vec::new(),
                 });
             }
-            sh.students.insert(stt_key(&stt), Student {
-                stt, name: name.to_string(), class: "10A1".into(),
-                ip: format!("192.168.1.{}", 101 + i),
-                conn_id: (i + 1) as u64, last_seen: Instant::now(),
-                connected, status: status.into(), score,
-                essay_pending: false,
-            });
+            sh.students.insert(
+                stt_key(&stt),
+                Student {
+                    stt,
+                    name: name.to_string(),
+                    class: "10A1".into(),
+                    ip: format!("192.168.1.{}", 101 + i),
+                    conn_id: (i + 1) as u64,
+                    last_seen: Instant::now(),
+                    connected,
+                    status: status.into(),
+                    score,
+                    essay_pending: false,
+                },
+            );
         }
         // Đề mẫu đã gửi + bắt đầu nên phòng tự khóa như luồng thật.
         sh.room_locked = true;
@@ -2192,7 +2945,9 @@ impl ServerApp {
         self.apply_demo_exam(1);
         self.log("🚀 Đã gửi đề + bắt đầu cho 30 máy (45 phút).".into());
         self.log("🔒 Phòng đã tự khóa sau khi gửi đề: không nhận thêm học sinh mới.".into());
-        self.log("📥 18 học sinh đã nộp bài (9 chờ chấm tự luận), 8 đang làm, 4 mất kết nối.".into());
+        self.log(
+            "📥 18 học sinh đã nộp bài (9 chờ chấm tự luận), 8 đang làm, 4 mất kết nối.".into(),
+        );
     }
 
     /// Nạp một đề mẫu demo vào editor + phòng thi, đồng thời cập nhật bài
@@ -2205,7 +2960,9 @@ impl ServerApp {
         self.editor = exam.clone();
         self.editor_messages = vec![format!(
             "Đề mẫu demo: {} ({} câu). Chọn câu ở danh sách để xem/sửa.",
-            DEMO_EXAM_LABELS[idx], exam.questions.len())];
+            DEMO_EXAM_LABELS[idx],
+            exam.questions.len()
+        )];
         self.editor_valid = None;
         self.exam = Some(exam);
         self.editor_file_name = Some(format!("Đề mẫu demo – {}", DEMO_EXAM_LABELS[idx]));
@@ -2216,11 +2973,8 @@ impl ServerApp {
             let mut sh = self.shared.lock().unwrap();
             let mut updates = Vec::new();
             let exam = self.exam.clone().unwrap();
-            let key: BTreeMap<usize, Question> = exam
-                .questions
-                .iter()
-                .map(|q| (q.id, q.clone()))
-                .collect();
+            let key: BTreeMap<usize, Question> =
+                exam.questions.iter().map(|q| (q.id, q.clone())).collect();
             for rec in &mut sh.results {
                 let i = rec.stt.parse::<usize>().unwrap_or(1).saturating_sub(1);
                 let details = demo_essay_details(idx, i);
@@ -2242,16 +2996,23 @@ impl ServerApp {
         }
         self.log(format!(
             "📄 Demo: đã nạp {} — 16 câu (Phần 1: 8, Phần 2: 2, Phần 3: 4, Phần 4: 2 tự luận).",
-            DEMO_EXAM_LABELS[idx]));
+            DEMO_EXAM_LABELS[idx]
+        ));
     }
 
     /// Thanh chọn 4 đề mẫu Tin học, chỉ hiện khi TN_DEMO=1.
     fn demo_bar_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
-            ui.add_sized(egui::vec2(190.0, CONTROL_H),
-                egui::Label::new(egui::RichText::new("ĐỀ MẪU TIN HỌC (DEMO)")
-                    .size(12.5).strong().color(MUTED)));
+            ui.add_sized(
+                egui::vec2(190.0, CONTROL_H),
+                egui::Label::new(
+                    egui::RichText::new("ĐỀ MẪU TIN HỌC (DEMO)")
+                        .size(12.5)
+                        .strong()
+                        .color(MUTED),
+                ),
+            );
             let btn_w = ((ui.available_width() - 36.0) / 4.0).floor();
             for (i, label) in DEMO_EXAM_LABELS.iter().enumerate() {
                 let clicked = if i == self.demo_exam_idx {
@@ -2275,7 +3036,9 @@ impl ServerApp {
             return;
         }
         self.draft_last_check = Instant::now();
-        let Ok(json) = serde_json::to_string(&self.editor) else { return };
+        let Ok(json) = serde_json::to_string(&self.editor) else {
+            return;
+        };
         if !force && json == self.draft_last_json {
             return;
         }
@@ -2337,7 +3100,11 @@ impl ServerApp {
             }
         }
         self.refresh_bank();
-        let count = self.bank_tree.as_ref().map(|t| t.count_files()).unwrap_or(0);
+        let count = self
+            .bank_tree
+            .as_ref()
+            .map(|t| t.count_files())
+            .unwrap_or(0);
         self.log(format!(
             "🗂 Ngân hàng đề: {} ({count} file .docx)",
             dir.display()
@@ -2355,9 +3122,7 @@ impl ServerApp {
     /// Ghi nhận file đề vừa nạp vào editor: hiện tên đề đang mở, và nếu file
     /// nằm trong ngân hàng thì Lưu đề sẽ ghi đè đúng file đó.
     fn note_editor_opened(&mut self, path: &Path) {
-        self.editor_file_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned());
+        self.editor_file_name = path.file_name().map(|n| n.to_string_lossy().into_owned());
         self.editor_bank_path = self
             .bank_dir
             .as_ref()
@@ -2427,7 +3192,11 @@ impl ServerApp {
             }
             BankAction::Refresh => {
                 self.refresh_bank();
-                let count = self.bank_tree.as_ref().map(|t| t.count_files()).unwrap_or(0);
+                let count = self
+                    .bank_tree
+                    .as_ref()
+                    .map(|t| t.count_files())
+                    .unwrap_or(0);
                 self.log(format!("🔄 Đã làm mới ngân hàng đề ({count} file .docx)."));
             }
             BankAction::OpenFile(path) => self.open_bank_exam(&path, target),
@@ -2449,11 +3218,7 @@ impl ServerApp {
         let bar_id = ui.id();
         let tree = self.bank_tree.clone();
         let has_bank = self.bank_dir.is_some();
-        let bank_missing = self
-            .bank_dir
-            .as_ref()
-            .map(|d| !d.is_dir())
-            .unwrap_or(false);
+        let bank_missing = self.bank_dir.as_ref().map(|d| !d.is_dir()).unwrap_or(false);
         // Chừa khoảng trống cuối chữ cho mũi tên sổ vẽ tay (font không có ▾).
         let button = egui::Button::new("Ngân hàng đề      ")
             .fill(CARD)
@@ -2649,17 +3414,15 @@ impl ServerApp {
     /// hàng thì nhắc và mở chọn thư mục trước. Demo không ghi file thật.
     fn editor_save_to_bank(&mut self) {
         if self.demo {
-            self.editor_messages = vec![
-                "Demo: không ghi file thật vào ngân hàng. Bỏ TN_DEMO để lưu đề.".into(),
-            ];
+            self.editor_messages =
+                vec!["Demo: không ghi file thật vào ngân hàng. Bỏ TN_DEMO để lưu đề.".into()];
             self.log("💾 Demo: Lưu đề không ghi file thật.".into());
             return;
         }
         let bank_ready = self.bank_dir.as_ref().map(|d| d.is_dir()).unwrap_or(false);
         if !bank_ready {
-            self.editor_messages = vec![
-                "Chưa chọn thư mục ngân hàng đề — hãy chọn thư mục trước khi Lưu đề.".into(),
-            ];
+            self.editor_messages =
+                vec!["Chưa chọn thư mục ngân hàng đề — hãy chọn thư mục trước khi Lưu đề.".into()];
             self.log("⚠️ Lưu đề: chưa chọn thư mục ngân hàng, mở chọn thư mục.".into());
             if !self.choose_bank_folder() {
                 return;
@@ -2697,18 +3460,14 @@ impl ServerApp {
             .parent()
             .ok_or_else(|| "Đường dẫn lưu đề không hợp lệ.".to_string())?;
         if !parent.is_dir() {
-            return Err(format!(
-                "Thư mục {} không còn tồn tại.",
-                parent.display()
-            ));
+            return Err(format!("Thư mục {} không còn tồn tại.", parent.display()));
         }
         let file_name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "DeThi.docx".to_string());
         let tmp = parent.join(format!(".{file_name}.tn-tmp"));
-        let write = std::fs::write(&tmp, &bytes)
-            .and_then(|()| std::fs::rename(&tmp, path));
+        let write = std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, path));
         if let Err(e) = write {
             let _ = std::fs::remove_file(&tmp);
             return Err(e.to_string());
@@ -2716,10 +3475,7 @@ impl ServerApp {
         self.editor_bank_path = Some(path.to_path_buf());
         self.editor_file_name = Some(file_name);
         self.refresh_bank();
-        self.editor_messages = vec![format!(
-            "✅ Đã lưu đề vào ngân hàng: {}",
-            path.display()
-        )];
+        self.editor_messages = vec![format!("✅ Đã lưu đề vào ngân hàng: {}", path.display())];
         self.log(format!("💾 Đã lưu đề vào ngân hàng: {}", path.display()));
         Ok(())
     }
@@ -2905,7 +3661,10 @@ impl ServerApp {
             return;
         };
         self.exam_path = path.display().to_string();
-        match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| parse_exam_docx(&b)) {
+        match std::fs::read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|b| parse_exam_docx(&b))
+        {
             Ok(exam) => {
                 let counts = part_counts(&exam);
                 self.log(format!(
@@ -2947,7 +3706,14 @@ impl ServerApp {
                 ));
                 return;
             }
-            self.shared.lock().unwrap().room_locked = false;
+            {
+                let mut sh = self.shared.lock().unwrap();
+                sh.room_locked = false;
+                sh.session_ended = false;
+                sh.review_keys.clear();
+                sh.collect_at_unix = None;
+                sh.current_exam = None;
+            }
             self.room_open = true;
             self.log("🏫 Đã mở lại phòng cho buổi mới. Học sinh nhập cùng mã phòng để vào.".into());
             return;
@@ -2963,7 +3729,12 @@ impl ServerApp {
             std::thread::spawn(move || tcp_thread(key, shared, log, next_conn));
         }
         self.listener_room_code = Some(code);
-        self.shared.lock().unwrap().room_locked = false;
+        {
+            let mut sh = self.shared.lock().unwrap();
+            sh.room_locked = false;
+            sh.session_ended = false;
+            sh.review_keys.clear();
+        }
         self.room_open = true;
         self.log("🏫 Đã mở phòng. Học sinh nhập cùng mã phòng để vào.".into());
     }
@@ -2994,6 +3765,19 @@ impl ServerApp {
         }
         let duration_secs = self.duration_min * 60;
         let start_at = now_unix();
+        {
+            let mut sh = self.shared.lock().unwrap();
+            sh.grace_secs = self.grace_secs;
+            sh.current_exam = Some(exam.clone());
+            sh.exam_start_unix = start_at;
+            sh.exam_duration_secs = duration_secs;
+            sh.answer_password = exam.answer_password.clone();
+            sh.session_ended = false;
+            sh.review_keys.clear();
+            sh.collect_at_unix = None;
+            sh.submitted.clear();
+            sh.reopened.clear();
+        }
         let mut sent = 0usize;
         let mut skipped = 0usize;
         {
@@ -3052,10 +3836,56 @@ impl ServerApp {
         self.set_room_locked(true);
     }
 
+    /// Giáo viên mở lại bài cho học sinh đã chọn nộp lại; ghi nhật ký
+    /// kiểm toán và báo xuống máy học sinh.
+    fn reopen_selected_student(&mut self) {
+        let Some(skey) = self.selected_student.clone() else {
+            self.log("⚠️ Hãy chọn học sinh trong bảng trước khi mở lại bài.".into());
+            return;
+        };
+        let (label, sender) = {
+            let mut sh = self.shared.lock().unwrap();
+            let Some(student) = sh.students.get(&skey).cloned() else {
+                drop(sh);
+                self.log("⚠️ Không tìm thấy học sinh đã chọn.".into());
+                return;
+            };
+            if !sh.submitted.contains_key(&skey) && student.score.is_none() {
+                let msg = format!(
+                    "⚠️ {} - {} chưa nộp bài, không cần mở lại.",
+                    student.stt, student.name
+                );
+                drop(sh);
+                self.log(msg);
+                return;
+            }
+            sh.submitted.remove(&skey);
+            sh.reopened.insert(skey.clone());
+            let sender = sh.senders.get(&student.conn_id).cloned();
+            if let Some(st) = sh.students.get_mut(&skey) {
+                st.score = None;
+                st.essay_pending = false;
+                st.status = "✍️ Đã mở lại bài".into();
+            }
+            (format!("{} - {}", student.stt, student.name), sender)
+        };
+        if let Some(sender) = sender {
+            let _ = sender.send(ServerMsg::Reopened);
+        }
+        append_audit(&format!("reopen student={label}"));
+        self.log(format!(
+            "🔓 Đã mở lại bài cho {label} nộp lại (đã ghi nhật ký)."
+        ));
+    }
+
     fn collect_now(&mut self) {
         let mut sent = 0usize;
         {
             let mut sh = self.shared.lock().unwrap();
+            sh.grace_secs = self.grace_secs;
+            if sh.collect_at_unix.is_none() {
+                sh.collect_at_unix = Some(now_unix());
+            }
             let targets: Vec<(String, u64)> = sh
                 .students
                 .iter()
@@ -3152,7 +3982,11 @@ impl ServerApp {
         for q in &mut exam.questions {
             normalize_question(q);
         }
-        self.editor_selected = if exam.questions.is_empty() { None } else { Some(0) };
+        self.editor_selected = if exam.questions.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
         self.editor_file_name = None;
         self.editor_bank_path = None;
         self.editor_messages = exam.warnings.iter().map(|w| format!("⚠️ {w}")).collect();
@@ -3167,18 +4001,20 @@ impl ServerApp {
         else {
             return;
         };
-        match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| parse_exam_docx(&b)) {
+        match std::fs::read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|b| parse_exam_docx(&b))
+        {
             Ok(exam) => {
                 let n = exam.questions.len();
                 let warnings = exam.warnings.clone();
                 self.load_into_editor(exam);
                 self.note_editor_opened(&path);
-                self.editor_messages.insert(
-                    0,
-                    format!("📥 Đã nhập {} câu từ {}", n, path.display()),
-                );
+                self.editor_messages
+                    .insert(0, format!("📥 Đã nhập {} câu từ {}", n, path.display()));
                 if warnings.is_empty() {
-                    self.editor_messages.push("Không có cảnh báo cú pháp.".into());
+                    self.editor_messages
+                        .push("Không có cảnh báo cú pháp.".into());
                 }
                 self.log(format!("📥 Soạn đề: đã nhập {n} câu từ {}", path.display()));
             }
@@ -3201,9 +4037,9 @@ impl ServerApp {
         else {
             return;
         };
-        match export_docx(&self.editor).and_then(|bytes| {
-            std::fs::write(&path, bytes).map_err(|e| e.to_string())
-        }) {
+        match export_docx(&self.editor)
+            .and_then(|bytes| std::fs::write(&path, bytes).map_err(|e| e.to_string()))
+        {
             Ok(()) => {
                 self.note_editor_opened(&path);
                 self.refresh_bank();
@@ -3236,7 +4072,10 @@ impl ServerApp {
 
     fn editor_use_for_room(&mut self) {
         if !self.editor_validate() {
-            self.log("⚠️ Đề soạn chưa hợp lệ, chưa dùng cho phòng thi. Xem danh sách lỗi ở tab Soạn đề.".into());
+            self.log(
+                "⚠️ Đề soạn chưa hợp lệ, chưa dùng cho phòng thi. Xem danh sách lỗi ở tab Soạn đề."
+                    .into(),
+            );
             return;
         }
         let mut exam = self.editor.clone();
@@ -3284,195 +4123,202 @@ impl ServerApp {
     }
 
     fn editor_ui(&mut self, ui: &mut egui::Ui) {
-      ui.spacing_mut().item_spacing = egui::vec2(12.0, 8.0);
-      let full_w = ui.available_width();
-      card_sized(ui, full_w, 0.0, |ui| {
-        section_title(ui, "SOẠN ĐỀ");
-        // Hàng 1: các nút soạn đề + ô Mật khẩu xem đáp án cùng một hàng
-        // thẳng CONTROL_H, khoảng cách đều 8px, ô mật khẩu lấp đầy phần
-        // còn lại tới mép phải thẻ (cân xứng với hàng ngân hàng bên dưới).
-        {
-            let labels = [
-                "Đề mới",
-                "Nhập file Word",
-                "Xuất file Word",
-                "Kiểm tra đề",
-                "Lưu đề",
-                "Dùng đề này cho phòng thi",
-            ];
-            let row_w = ui.available_width();
-            let gap = 8.0;
-            let password_label = "Mật khẩu xem đáp án:";
-            let password_label_w = text_width(ui, password_label).ceil();
-            let mut widths: Vec<f32> = labels
-                .iter()
-                .map(|t| text_width(ui, t).ceil() + 22.0)
-                .collect();
-            // 6 nút + nhãn + ô mật khẩu = 7 khoảng cách; ô mật khẩu tối
-            // thiểu 110px, cửa sổ hẹp thì thu các nút theo cùng tỉ lệ.
-            let buttons_w: f32 = widths.iter().sum();
-            let password_w = row_w - buttons_w - password_label_w - gap * 7.0;
-            let password_w = if password_w < 110.0 {
-                let scale = ((row_w - password_label_w - gap * 7.0 - 110.0) / buttons_w)
-                    .clamp(0.6, 1.0);
-                for w in &mut widths {
-                    *w = (*w * scale).floor();
-                }
-                (row_w - widths.iter().sum::<f32>() - password_label_w - gap * 7.0).max(60.0)
-            } else {
-                password_w
-            };
-            ui.allocate_ui_with_layout(
-                egui::vec2(row_w, CONTROL_H),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    ui.spacing_mut().interact_size.y = CONTROL_H;
-                    ui.spacing_mut().button_padding = egui::vec2(11.0, 8.0);
-                    if secondary_button_sized(ui, widths[0], labels[0]).clicked() {
-                        self.editor = empty_exam();
-                        self.editor_selected = None;
-                        self.editor_file_name = None;
-                        self.editor_bank_path = None;
-                        self.editor_messages =
-                            vec!["Đã tạo đề trống. Bấm Thêm câu theo từng phần.".into()];
-                        self.editor_valid = None;
-                        // Ghi đè bản nháp bằng đề trống để không khôi phục lại đề cũ.
-                        self.autosave_draft(true);
+        ui.spacing_mut().item_spacing = egui::vec2(12.0, 8.0);
+        let full_w = ui.available_width();
+        card_sized(ui, full_w, 0.0, |ui| {
+            section_title(ui, "SOẠN ĐỀ");
+            // Hàng 1: các nút soạn đề + ô Mật khẩu xem đáp án cùng một hàng
+            // thẳng CONTROL_H, khoảng cách đều 8px, ô mật khẩu lấp đầy phần
+            // còn lại tới mép phải thẻ (cân xứng với hàng ngân hàng bên dưới).
+            {
+                let labels = [
+                    "Đề mới",
+                    "Nhập file Word",
+                    "Xuất file Word",
+                    "Kiểm tra đề",
+                    "Lưu đề",
+                    "Dùng đề này cho phòng thi",
+                ];
+                let row_w = ui.available_width();
+                let gap = 8.0;
+                let password_label = "Mật khẩu xem đáp án:";
+                let password_label_w = text_width(ui, password_label).ceil();
+                let mut widths: Vec<f32> = labels
+                    .iter()
+                    .map(|t| text_width(ui, t).ceil() + 22.0)
+                    .collect();
+                // 6 nút + nhãn + ô mật khẩu = 7 khoảng cách; ô mật khẩu tối
+                // thiểu 110px, cửa sổ hẹp thì thu các nút theo cùng tỉ lệ.
+                let buttons_w: f32 = widths.iter().sum();
+                let password_w = row_w - buttons_w - password_label_w - gap * 7.0;
+                let password_w = if password_w < 110.0 {
+                    let scale = ((row_w - password_label_w - gap * 7.0 - 110.0) / buttons_w)
+                        .clamp(0.6, 1.0);
+                    for w in &mut widths {
+                        *w = (*w * scale).floor();
                     }
-                    if secondary_button_sized(ui, widths[1], labels[1]).clicked() {
-                        self.editor_import_docx();
-                    }
-                    if secondary_button_sized(ui, widths[2], labels[2]).clicked() {
-                        self.editor_export_docx();
-                    }
-                    if secondary_button_sized(ui, widths[3], labels[3]).clicked() {
-                        self.editor_validate();
-                    }
-                    if secondary_button_sized(ui, widths[4], labels[4]).clicked() {
-                        self.editor_save_to_bank();
-                    }
-                    if primary_button_enabled_sized(ui, true, widths[5], labels[5]).clicked() {
-                        self.editor_use_for_room();
-                    }
-                    fixed_label(ui, password_label_w, password_label);
-                    ui.add_sized(
-                        egui::vec2(password_w, CONTROL_H),
-                        egui::TextEdit::singleline(&mut self.editor.answer_password)
-                            .margin(egui::vec2(10.0, 9.0))
-                            .hint_text("Để trống nếu không dùng"),
-                    );
-                },
-            );
-        }
-        // Hàng 2: nút Ngân hàng đề + tên thư mục ngân hàng + tên đề đang mở,
-        // chip tổng số câu chốt mép phải; mọi mục cao CONTROL_H, cách đều 8px.
-        {
-            let row_w = ui.available_width();
-            let gap = 8.0;
-            let bank_btn_w = 168.0;
-            let c = part_counts(&self.editor);
-            let chip = format!(
-                "Tổng {} câu — P1: {} | P2: {} | P3: {} | P4: {}",
-                self.editor.questions.len(),
-                c[0],
-                c[1],
-                c[2],
-                c[3]
-            );
-            let chip_w = text_width(ui, &chip).ceil() + 28.0;
-            let labels_w = (row_w - bank_btn_w - chip_w - gap * 3.0).max(120.0);
-            let folder_w = (labels_w * 0.42).floor();
-            let exam_w = labels_w - folder_w;
-            let folder_name = self.bank_folder_name();
-            let folder_hover = self
-                .bank_dir
-                .as_ref()
-                .map(|d| d.display().to_string())
-                .unwrap_or_else(|| "Bấm Ngân hàng đề để chọn thư mục".to_string());
-            let exam_name = self
-                .editor_file_name
-                .clone()
-                .unwrap_or_else(|| "(chưa đặt tên)".to_string());
-            let exam_hover = self
-                .editor_bank_path
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| exam_name.clone());
-            ui.allocate_ui_with_layout(
-                egui::vec2(row_w, CONTROL_H),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    ui.spacing_mut().interact_size.y = CONTROL_H;
-                    self.bank_menu_ui(ui, BankTarget::Editor, bank_btn_w);
-                    truncated_label(
-                        ui,
-                        folder_w,
-                        label_job(&[("Thư mục ngân hàng: ", MUTED), (&folder_name, TEXT)]),
-                        &folder_hover,
-                    );
-                    truncated_label(
-                        ui,
-                        exam_w,
-                        label_job(&[("Đề đang mở: ", MUTED), (&exam_name, TEXT)]),
-                        &exam_hover,
-                    );
-                    egui::Frame::none()
-                        .fill(SOFT)
-                        .rounding(999.0)
-                        .inner_margin(egui::Margin::symmetric(14.0, 0.0))
-                        .show(ui, |ui| {
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(chip_w - 28.0, CONTROL_H),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        egui::RichText::new(&chip)
-                                            .size(13.0)
-                                            .strong()
-                                            .color(INDIGO_DARK),
-                                    );
-                                },
-                            );
-                        });
-                },
-            );
-        }
-        form_row(ui, "Thêm câu:", |ui| {
-            let btn_w = ((ui.available_width() - 36.0) / 4.0).floor();
-            for part in 1..=4u8 {
-                let name = match part {
-                    1 => "Phần 1 (trắc nghiệm)",
-                    2 => "Phần 2 (Đúng/Sai)",
-                    3 => "Phần 3 (trả lời ngắn)",
-                    _ => "Phần 4 (tự luận)",
+                    (row_w - widths.iter().sum::<f32>() - password_label_w - gap * 7.0).max(60.0)
+                } else {
+                    password_w
                 };
-                if secondary_button_sized(ui, btn_w, &format!("+ {name}")).clicked() {
-                    self.editor_add_question(part);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(row_w, CONTROL_H),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        ui.spacing_mut().interact_size.y = CONTROL_H;
+                        ui.spacing_mut().button_padding = egui::vec2(11.0, 8.0);
+                        if secondary_button_sized(ui, widths[0], labels[0]).clicked() {
+                            self.editor = empty_exam();
+                            self.editor_selected = None;
+                            self.editor_file_name = None;
+                            self.editor_bank_path = None;
+                            self.editor_messages =
+                                vec!["Đã tạo đề trống. Bấm Thêm câu theo từng phần.".into()];
+                            self.editor_valid = None;
+                            // Ghi đè bản nháp bằng đề trống để không khôi phục lại đề cũ.
+                            self.autosave_draft(true);
+                        }
+                        if secondary_button_sized(ui, widths[1], labels[1]).clicked() {
+                            self.editor_import_docx();
+                        }
+                        if secondary_button_sized(ui, widths[2], labels[2]).clicked() {
+                            self.editor_export_docx();
+                        }
+                        if secondary_button_sized(ui, widths[3], labels[3]).clicked() {
+                            self.editor_validate();
+                        }
+                        if secondary_button_sized(ui, widths[4], labels[4]).clicked() {
+                            self.editor_save_to_bank();
+                        }
+                        if primary_button_enabled_sized(ui, true, widths[5], labels[5]).clicked() {
+                            self.editor_use_for_room();
+                        }
+                        fixed_label(ui, password_label_w, password_label);
+                        ui.add_sized(
+                            egui::vec2(password_w, CONTROL_H),
+                            egui::TextEdit::singleline(&mut self.editor.answer_password)
+                                .margin(egui::vec2(10.0, 9.0))
+                                .hint_text("Để trống nếu không dùng"),
+                        );
+                    },
+                );
+            }
+            // Hàng 2: nút Ngân hàng đề + tên thư mục ngân hàng + tên đề đang mở,
+            // chip tổng số câu chốt mép phải; mọi mục cao CONTROL_H, cách đều 8px.
+            {
+                let row_w = ui.available_width();
+                let gap = 8.0;
+                let bank_btn_w = 168.0;
+                let c = part_counts(&self.editor);
+                let chip = format!(
+                    "Tổng {} câu — P1: {} | P2: {} | P3: {} | P4: {}",
+                    self.editor.questions.len(),
+                    c[0],
+                    c[1],
+                    c[2],
+                    c[3]
+                );
+                let chip_w = text_width(ui, &chip).ceil() + 28.0;
+                let labels_w = (row_w - bank_btn_w - chip_w - gap * 3.0).max(120.0);
+                let folder_w = (labels_w * 0.42).floor();
+                let exam_w = labels_w - folder_w;
+                let folder_name = self.bank_folder_name();
+                let folder_hover = self
+                    .bank_dir
+                    .as_ref()
+                    .map(|d| d.display().to_string())
+                    .unwrap_or_else(|| "Bấm Ngân hàng đề để chọn thư mục".to_string());
+                let exam_name = self
+                    .editor_file_name
+                    .clone()
+                    .unwrap_or_else(|| "(chưa đặt tên)".to_string());
+                let exam_hover = self
+                    .editor_bank_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| exam_name.clone());
+                ui.allocate_ui_with_layout(
+                    egui::vec2(row_w, CONTROL_H),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        ui.spacing_mut().interact_size.y = CONTROL_H;
+                        self.bank_menu_ui(ui, BankTarget::Editor, bank_btn_w);
+                        truncated_label(
+                            ui,
+                            folder_w,
+                            label_job(&[("Thư mục ngân hàng: ", MUTED), (&folder_name, TEXT)]),
+                            &folder_hover,
+                        );
+                        truncated_label(
+                            ui,
+                            exam_w,
+                            label_job(&[("Đề đang mở: ", MUTED), (&exam_name, TEXT)]),
+                            &exam_hover,
+                        );
+                        egui::Frame::none()
+                            .fill(SOFT)
+                            .rounding(999.0)
+                            .inner_margin(egui::Margin::symmetric(14.0, 0.0))
+                            .show(ui, |ui| {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(chip_w - 28.0, CONTROL_H),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(&chip)
+                                                .size(13.0)
+                                                .strong()
+                                                .color(INDIGO_DARK),
+                                        );
+                                    },
+                                );
+                            });
+                    },
+                );
+            }
+            form_row(ui, "Thêm câu:", |ui| {
+                let btn_w = ((ui.available_width() - 36.0) / 4.0).floor();
+                for part in 1..=4u8 {
+                    let name = match part {
+                        1 => "Phần 1 (trắc nghiệm)",
+                        2 => "Phần 2 (Đúng/Sai)",
+                        3 => "Phần 3 (trả lời ngắn)",
+                        _ => "Phần 4 (tự luận)",
+                    };
+                    if secondary_button_sized(ui, btn_w, &format!("+ {name}")).clicked() {
+                        self.editor_add_question(part);
+                    }
                 }
+            });
+            ui.label(
+                egui::RichText::new(match &self.draft_saved_at {
+                    Some(at) => format!(
+                        "Bản nháp tự lưu lúc {at} · Bấm Lưu đề để lưu vào ngân hàng (.docx)"
+                    ),
+                    None => "Bản nháp tự lưu khi soạn · Bấm Lưu đề để lưu vào ngân hàng (.docx)"
+                        .to_string(),
+                })
+                .size(12.5)
+                .color(MUTED),
+            );
+            if !self.editor_messages.is_empty() {
+                let color = match self.editor_valid {
+                    Some(true) => TEAL,
+                    Some(false) => egui::Color32::from_rgb(0xDC, 0x26, 0x26),
+                    None => egui::Color32::from_rgb(0xB4, 0x53, 0x09),
+                };
+                egui::ScrollArea::vertical()
+                    .id_salt("editor_messages")
+                    .max_height(110.0)
+                    .show(ui, |ui| {
+                        for m in &self.editor_messages {
+                            ui.colored_label(color, m);
+                        }
+                    });
             }
         });
-        ui.label(egui::RichText::new(match &self.draft_saved_at {
-            Some(at) => format!("Bản nháp tự lưu lúc {at} · Bấm Lưu đề để lưu vào ngân hàng (.docx)"),
-            None => "Bản nháp tự lưu khi soạn · Bấm Lưu đề để lưu vào ngân hàng (.docx)".to_string(),
-        }).size(12.5).color(MUTED));
-        if !self.editor_messages.is_empty() {
-            let color = match self.editor_valid {
-                Some(true) => TEAL,
-                Some(false) => egui::Color32::from_rgb(0xDC, 0x26, 0x26),
-                None => egui::Color32::from_rgb(0xB4, 0x53, 0x09),
-            };
-            egui::ScrollArea::vertical()
-                .id_salt("editor_messages")
-                .max_height(110.0)
-                .show(ui, |ui| {
-                    for m in &self.editor_messages {
-                        ui.colored_label(color, m);
-                    }
-                });
-        }
-      });
         ui.add_space(12.0);
 
         // Thao tác trên câu đang chọn (xử lý sau khi vẽ danh sách/form).
@@ -3671,7 +4517,7 @@ impl ServerApp {
                     match q.kind {
                         QuestionKind::Single => {
                             let mut correct = q.correct.first().cloned().unwrap_or_else(|| "A".into());
-                            for i in 0..4 {
+                            for (i, choice) in q.choices.iter_mut().enumerate().take(4) {
                                 let letter = ((b'A' + i as u8) as char).to_string();
                                 ui.horizontal_top(|ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -3684,7 +4530,7 @@ impl ServerApp {
                                     );
                                     let w = ui.available_width();
                                     resizable_inline_editor(ui, &mut heights, &mut expanded,
-                                        &format!("choice-{sel}-{i}"), &mut q.choices[i], w,
+                                        &format!("choice-{sel}-{i}"), choice, w,
                                         &format!("Lựa chọn {letter}"),
                                         ExpandTarget::ChoiceText(sel, i));
                                 });
@@ -3695,9 +4541,9 @@ impl ServerApp {
                         QuestionKind::TrueFalse => {
                             form_row(ui, "Thang điểm ý đúng:", |ui| {
                                 let w = ((ui.available_width() - 36.0) / 4.0).floor().min(110.0);
-                                for i in 0..4 {
+                                for point in q.part_points.iter_mut().take(4) {
                                     ui.add_sized(egui::vec2(w, CONTROL_H),
-                                        egui::DragValue::new(&mut q.part_points[i])
+                                        egui::DragValue::new(point)
                                             .range(0.0..=10.0)
                                             .speed(0.05));
                                 }
@@ -3862,9 +4708,11 @@ impl ServerApp {
 
         match action {
             Some("add_same") => {
-                let part = self.editor_selected
+                let part = self
+                    .editor_selected
                     .and_then(|i| self.editor.questions.get(i))
-                    .map(|q| q.part).unwrap_or(4);
+                    .map(|q| q.part)
+                    .unwrap_or(4);
                 self.editor_add_question(part);
             }
             Some("up") => {
@@ -3913,17 +4761,23 @@ impl ServerApp {
 
     /// Cửa sổ soạn bung gần toàn màn hình cho ô nội dung/bộ test.
     fn expanded_editor_ui(&mut self, ctx: &egui::Context) {
-        let Some(target) = self.expanded_editor else { return };
+        let Some(target) = self.expanded_editor else {
+            return;
+        };
         let (title, monospace) = match target {
             ExpandTarget::QuestionText(_) => ("Soạn nội dung câu hỏi".to_string(), false),
             ExpandTarget::ChoiceText(i, ci) => {
                 let letter = (b'A' + ci.min(3) as u8) as char;
                 let part = self.editor.questions.get(i).map(|q| q.part).unwrap_or(1);
-                (format!("Soạn {} {letter}",
-                    if part == 2 { "ý" } else { "lựa chọn" }), false)
+                (
+                    format!("Soạn {} {letter}", if part == 2 { "ý" } else { "lựa chọn" }),
+                    false,
+                )
             }
             ExpandTarget::TestInput(_, _) => ("Soạn dữ liệu vào của bộ test".to_string(), true),
-            ExpandTarget::TestExpected(_, _) => ("Soạn kết quả mong đợi của bộ test".to_string(), true),
+            ExpandTarget::TestExpected(_, _) => {
+                ("Soạn kết quả mong đợi của bộ test".to_string(), true)
+            }
         };
         let screen = ctx.screen_rect();
         let mut open = true;
@@ -3935,40 +4789,55 @@ impl ServerApp {
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
                 let text: Option<&mut String> = match target {
-                    ExpandTarget::QuestionText(i) =>
-                        self.editor.questions.get_mut(i).map(|q| &mut q.text),
-                    ExpandTarget::ChoiceText(i, ci) => self.editor.questions
-                        .get_mut(i).and_then(|q| q.choices.get_mut(ci)),
-                    ExpandTarget::TestInput(i, ti) => self.editor.questions
-                        .get_mut(i).and_then(|q| q.tests.get_mut(ti)).map(|tc| &mut tc.input),
-                    ExpandTarget::TestExpected(i, ti) => self.editor.questions
-                        .get_mut(i).and_then(|q| q.tests.get_mut(ti)).map(|tc| &mut tc.expected),
+                    ExpandTarget::QuestionText(i) => {
+                        self.editor.questions.get_mut(i).map(|q| &mut q.text)
+                    }
+                    ExpandTarget::ChoiceText(i, ci) => self
+                        .editor
+                        .questions
+                        .get_mut(i)
+                        .and_then(|q| q.choices.get_mut(ci)),
+                    ExpandTarget::TestInput(i, ti) => self
+                        .editor
+                        .questions
+                        .get_mut(i)
+                        .and_then(|q| q.tests.get_mut(ti))
+                        .map(|tc| &mut tc.input),
+                    ExpandTarget::TestExpected(i, ti) => self
+                        .editor
+                        .questions
+                        .get_mut(i)
+                        .and_then(|q| q.tests.get_mut(ti))
+                        .map(|tc| &mut tc.expected),
                 };
                 match text {
                     Some(text) => {
-                        let mut edit = egui::TextEdit::multiline(text)
-                            .desired_width(f32::INFINITY);
-                        if monospace { edit = edit.font(egui::TextStyle::Monospace); }
+                        let mut edit = egui::TextEdit::multiline(text).desired_width(f32::INFINITY);
+                        if monospace {
+                            edit = edit.font(egui::TextStyle::Monospace);
+                        }
                         let h = (ui.available_height() - 52.0).max(160.0);
                         ui.add_sized(egui::vec2(ui.available_width(), h), edit);
                     }
-                    None => { ui.label("Câu hỏi không còn tồn tại."); }
+                    None => {
+                        ui.label("Câu hỏi không còn tồn tại.");
+                    }
                 }
                 ui.horizontal(|ui| {
                     if primary_button(ui, "Đóng").clicked() {
                         self.expanded_editor = None;
                     }
-                    ui.label(egui::RichText::new(
-                        "Nội dung sửa tại đây áp dụng ngay vào form soạn đề.")
-                        .size(12.5).color(MUTED));
+                    ui.label(
+                        egui::RichText::new("Nội dung sửa tại đây áp dụng ngay vào form soạn đề.")
+                            .size(12.5)
+                            .color(MUTED),
+                    );
                 });
             });
         if !open {
             self.expanded_editor = None;
         }
     }
-
-
 
     /// Mở bảng chấm tự luận của một học sinh (bấm Chờ chấm/Đã chấm):
     /// chọn sẵn câu đầu tiên còn chờ chấm, xóa điểm đang nhập dở cũ.
@@ -3983,7 +4852,10 @@ impl ServerApp {
                 .unwrap_or(0)
         };
         self.selected_student = Some(skey.to_string());
-        self.grade_dialog = Some(GradeDialog { skey: skey.to_string(), idx });
+        self.grade_dialog = Some(GradeDialog {
+            skey: skey.to_string(),
+            idx,
+        });
     }
 
     /// Phần chung của bảng chấm/Xem bài: bài làm (văn bản/mã/file),
@@ -4003,9 +4875,7 @@ impl ServerApp {
                     } else {
                         match open_with_default_app(fpath) {
                             Ok(()) => self.log(format!("📂 Đã mở file nộp {fname}")),
-                            Err(e) => {
-                                self.log(format!("❌ Không mở được file {fname}: {e}"))
-                            }
+                            Err(e) => self.log(format!("❌ Không mở được file {fname}: {e}")),
                         }
                     }
                 }
@@ -4087,10 +4957,15 @@ impl ServerApp {
     /// lưu điểm từng câu độc lập; còn câu chưa chấm thì bảng học sinh
     /// vẫn hiện "Chờ chấm".
     fn grade_dialog_ui(&mut self, ctx: &egui::Context) {
-        let Some(mut dialog) = self.grade_dialog.take() else { return };
+        let Some(mut dialog) = self.grade_dialog.take() else {
+            return;
+        };
         let record = {
             let sh = self.shared.lock().unwrap();
-            sh.results.iter().find(|r| stt_key(&r.stt) == dialog.skey).cloned()
+            sh.results
+                .iter()
+                .find(|r| stt_key(&r.stt) == dialog.skey)
+                .cloned()
         };
         let mut open = true;
         let mut close = false;
@@ -4237,7 +5112,9 @@ impl ServerApp {
     /// Cửa sổ Xem bài (chỉ đọc): chọn học sinh, xem từng câu + đáp án
     /// đã chọn/viết + điểm từng phần. Chấm tự luận qua bảng chấm riêng.
     fn view_paper_ui(&mut self, ctx: &egui::Context) {
-        let Some(mut skey) = self.view_student.take() else { return };
+        let Some(mut skey) = self.view_student.take() else {
+            return;
+        };
         let (students, record, key) = {
             let sh = self.shared.lock().unwrap();
             (
@@ -4449,17 +5326,17 @@ impl ServerApp {
                 None => "Chờ chấm".to_string(),
             },
             _ => {
-                let key: BTreeMap<usize, Question> =
-                    [(q.id, q.clone())].into_iter().collect();
+                let key: BTreeMap<usize, Question> = [(q.id, q.clone())].into_iter().collect();
                 let got = score(
                     &key,
-                    &[Answer { question_id: q.id, values: values.clone() }],
+                    &[Answer {
+                        question_id: q.id,
+                        values: values.clone(),
+                    }],
                 );
                 let earned = got.part1 + got.part2 + got.part3;
                 let max = match q.kind {
-                    QuestionKind::TrueFalse => {
-                        q.part_points.last().copied().unwrap_or(0.0)
-                    }
+                    QuestionKind::TrueFalse => q.part_points.last().copied().unwrap_or(0.0),
                     _ => q.points,
                 };
                 format!("{earned:.2} / {max:.2} điểm")
@@ -4467,12 +5344,9 @@ impl ServerApp {
         };
         ui.separator();
         ui.label(
-            egui::RichText::new(format!(
-                "Câu {number} · Phần {} · {points_text}",
-                q.part
-            ))
-            .strong()
-            .color(TEXT),
+            egui::RichText::new(format!("Câu {number} · Phần {} · {points_text}", q.part))
+                .strong()
+                .color(TEXT),
         );
         ui.label(&q.text);
         match q.kind {
@@ -4488,14 +5362,19 @@ impl ServerApp {
                         (false, true) => " (đáp án đúng)",
                         (false, false) => "",
                     };
-                    let mut text = egui::RichText::new(format!("{letter}. {choice}{mark}"))
-                        .color(if is_chosen {
-                            if is_correct { TEAL } else { egui::Color32::from_rgb(0xDC, 0x26, 0x26) }
+                    let mut text = egui::RichText::new(format!("{letter}. {choice}{mark}")).color(
+                        if is_chosen {
+                            if is_correct {
+                                TEAL
+                            } else {
+                                egui::Color32::from_rgb(0xDC, 0x26, 0x26)
+                            }
                         } else if is_correct {
                             TEAL
                         } else {
                             TEXT
-                        });
+                        },
+                    );
                     if is_chosen || is_correct {
                         text = text.strong();
                     }
@@ -4513,7 +5392,11 @@ impl ServerApp {
                     ui.label(
                         egui::RichText::new(format!(
                             "{letter}. {choice} — học sinh: {} · đáp án: {want}",
-                            if chosen.is_empty() { "(bỏ trống)" } else { &chosen }
+                            if chosen.is_empty() {
+                                "(bỏ trống)"
+                            } else {
+                                &chosen
+                            }
                         ))
                         .color(if chosen == want && !chosen.is_empty() {
                             TEAL
@@ -4527,7 +5410,11 @@ impl ServerApp {
                 let chosen = values.first().cloned().unwrap_or_default();
                 ui.label(format!(
                     "Học sinh viết: {}",
-                    if chosen.trim().is_empty() { "(bỏ trống)" } else { &chosen }
+                    if chosen.trim().is_empty() {
+                        "(bỏ trống)"
+                    } else {
+                        &chosen
+                    }
                 ));
                 ui.label(
                     egui::RichText::new(format!(
@@ -4545,9 +5432,7 @@ impl ServerApp {
                 None => {
                     let chosen = values.first().cloned().unwrap_or_default();
                     if chosen.trim().is_empty() {
-                        ui.label(
-                            egui::RichText::new("Học sinh bỏ trống câu này.").color(MUTED),
-                        );
+                        ui.label(egui::RichText::new("Học sinh bỏ trống câu này.").color(MUTED));
                     } else {
                         ui.label(&chosen);
                     }
@@ -4659,10 +5544,8 @@ impl ServerApp {
         let draft = draft_path();
         let results = results_path();
         let bai_nop = bai_nop_root();
-        let tmp_files = collect_tmp_files(
-            &[data_dir(), exe_dir()],
-            self.bank_dir.as_deref(),
-        );
+        let tmp_files =
+            collect_tmp_files(&[data_dir(), server_data_dir()], self.bank_dir.as_deref());
         let tmp_size = tmp_files.iter().map(|p| path_size(p)).sum();
         self.clean_data_dialog = Some(CleanDataDialog {
             draft: false,
@@ -4677,7 +5560,9 @@ impl ServerApp {
     }
 
     fn clean_data_dialog_ui(&mut self, ctx: &egui::Context) {
-        let Some(mut dialog) = self.clean_data_dialog.take() else { return };
+        let Some(mut dialog) = self.clean_data_dialog.take() else {
+            return;
+        };
         let mut open = true;
         let mut cancel = false;
         let mut do_delete = false;
@@ -4939,7 +5824,9 @@ impl ServerApp {
     }
 
     fn end_session_dialog_ui(&mut self, ctx: &egui::Context) {
-        let Some(mut dialog) = self.end_session_dialog.take() else { return };
+        let Some(mut dialog) = self.end_session_dialog.take() else {
+            return;
+        };
         let (total, submitted, pending, online) = self.session_summary();
         let mut open = true;
         let mut cancel = false;
@@ -5032,7 +5919,7 @@ impl ServerApp {
     /// (không xóa gì thêm). Demo chỉ mô phỏng.
     fn do_end_session(&mut self, clean_students: bool) -> bool {
         let stamp = archive_stamp_from_unix(now_unix());
-        let (archive_results, archive_bai_nop) = archive_paths(&exe_dir(), &stamp);
+        let (archive_results, archive_bai_nop) = archive_paths(&server_data_dir(), &stamp);
         if self.demo {
             if clean_students {
                 self.clean_student_temp_files();
@@ -5051,7 +5938,10 @@ impl ServerApp {
         let archive_bai_nop = unique_archive_path(&archive_bai_nop);
         if let Some(dir) = archive_results.parent() {
             if let Err(e) = std::fs::create_dir_all(dir) {
-                self.log(format!("❌ Không tạo được thư mục lưu trữ {}: {e}", dir.display()));
+                self.log(format!(
+                    "❌ Không tạo được thư mục lưu trữ {}: {e}",
+                    dir.display()
+                ));
                 return false;
             }
         }
@@ -5070,11 +5960,13 @@ impl ServerApp {
                 "🗄 Đã lưu trữ kết quả buổi thi: {}",
                 archive_results.display()
             )),
-            Ok(false) => self.log(
-                "🗄 Buổi thi không có kết quả nào để lưu trữ (chưa có bài nộp).".into(),
-            ),
+            Ok(false) => {
+                self.log("🗄 Buổi thi không có kết quả nào để lưu trữ (chưa có bài nộp).".into())
+            }
             Err(e) => {
-                self.log(format!("❌ Không lưu trữ được kết quả: {e} — chưa kết thúc buổi thi."));
+                self.log(format!(
+                    "❌ Không lưu trữ được kết quả: {e} — chưa kết thúc buổi thi."
+                ));
                 return false;
             }
         }
@@ -5099,9 +5991,16 @@ impl ServerApp {
         }
         {
             let mut sh = self.shared.lock().unwrap();
+            // Giữ key để học sinh xem đáp án bằng mật khẩu sau buổi thi;
+            // bảng/kết quả hiện hành vẫn được xóa như trước.
+            sh.review_keys = std::mem::take(&mut sh.keys);
+            sh.session_ended = true;
+            sh.current_exam = None;
+            sh.collect_at_unix = None;
+            sh.submitted.clear();
+            sh.reopened.clear();
             sh.students.clear();
             sh.results.clear();
-            sh.keys.clear();
             sh.papers.clear();
             sh.room_locked = false;
         }
@@ -5132,7 +6031,11 @@ impl ServerApp {
     fn export_excel(&mut self, blank_essay: bool) {
         let Some(path) = rfd::FileDialog::new()
             .add_filter("Excel", &["xlsx"])
-            .set_file_name(if blank_essay { "BangDiemDienTay.xlsx" } else { "KetQuaThi.xlsx" })
+            .set_file_name(if blank_essay {
+                "BangDiemDienTay.xlsx"
+            } else {
+                "KetQuaThi.xlsx"
+            })
             .save_file()
         else {
             return;
@@ -5143,9 +6046,15 @@ impl ServerApp {
                 if !blank_essay {
                     self.exported_excel = true;
                 }
-                self.log(format!("✅ Đã xuất Excel{}: {}",
-                if blank_essay { " điền tay (cột Điểm TL để trống)" } else { "" },
-                path.display()))
+                self.log(format!(
+                    "✅ Đã xuất Excel{}: {}",
+                    if blank_essay {
+                        " điền tay (cột Điểm TL để trống)"
+                    } else {
+                        ""
+                    },
+                    path.display()
+                ))
             }
             Err(e) => self.log(format!("❌ Lỗi xuất Excel: {e}")),
         }
@@ -5161,7 +6070,10 @@ impl ServerApp {
         let (records, next_pending, label) = {
             let mut sh = self.shared.lock().unwrap();
             let rec = sh.results.iter_mut().find(|r| stt_key(&r.stt) == skey)?;
-            let idx = rec.essay_details.iter().position(|d| d.question_id == question_id)?;
+            let idx = rec
+                .essay_details
+                .iter()
+                .position(|d| d.question_id == question_id)?;
             let was_pending = rec.essay_details[idx].awarded.is_none();
             let max = rec.essay_details[idx].max_points.max(0.0);
             let awarded = round2(value.clamp(0.0, max));
@@ -5169,9 +6081,7 @@ impl ServerApp {
             recompute_essay(rec);
             let pending = essay_pending(&rec.essay_details);
             let next_pending = if was_pending {
-                rec.essay_details
-                    .iter()
-                    .position(|d| d.awarded.is_none())
+                rec.essay_details.iter().position(|d| d.awarded.is_none())
             } else {
                 None
             };
@@ -5180,7 +6090,11 @@ impl ServerApp {
                 rec.stt,
                 rec.name,
                 idx + 1,
-                if pending { " (còn câu chờ chấm)" } else { " (đã chấm xong tự luận)" }
+                if pending {
+                    " (còn câu chờ chấm)"
+                } else {
+                    " (đã chấm xong tự luận)"
+                }
             );
             let sc = rec.score.clone();
             if let Some(s) = sh.students.get_mut(skey) {
@@ -5257,9 +6171,7 @@ fn bank_picker_tree_ui(
                 header = header.open(Some(true));
             }
             header.show(ui, |ui| {
-                if let Some(path) =
-                    bank_picker_tree_ui(ui, child, depth + 1, searching, selected)
-                {
+                if let Some(path) = bank_picker_tree_ui(ui, child, depth + 1, searching, selected) {
                     chosen = Some(path);
                 }
             });
@@ -5314,18 +6226,32 @@ fn sorted_students(sh: &Shared) -> Vec<Student> {
     v
 }
 
-fn write_excel(path: &std::path::Path, students: &[Student], blank_essay: bool) -> Result<(), String> {
+fn write_excel(
+    path: &std::path::Path,
+    students: &[Student],
+    blank_essay: bool,
+) -> Result<(), String> {
     use rust_xlsxwriter::{Format, Workbook};
     let mut wb = Workbook::new();
     let ws = wb.add_worksheet();
     ws.set_name("Kết quả").map_err(|e| e.to_string())?;
     let bold = Format::new().set_bold();
-    let headers = ["STT", "Họ tên", "Lớp", "Điểm TN", "Điểm Đ/S", "Điểm Ngắn", "Điểm TL", "Tổng"];
+    let headers = [
+        "STT",
+        "Họ tên",
+        "Lớp",
+        "Điểm TN",
+        "Điểm Đ/S",
+        "Điểm Ngắn",
+        "Điểm TL",
+        "Tổng",
+    ];
     let widths = [8.0, 32.0, 12.0, 12.0, 12.0, 12.0, 12.0, 12.0];
     for (col, (h, w)) in headers.iter().zip(widths.iter()).enumerate() {
         ws.write_string_with_format(0, col as u16, *h, &bold)
             .map_err(|e| e.to_string())?;
-        ws.set_column_width(col as u16, *w).map_err(|e| e.to_string())?;
+        ws.set_column_width(col as u16, *w)
+            .map_err(|e| e.to_string())?;
     }
     for (i, s) in students.iter().enumerate() {
         let row = (i + 1) as u32;
@@ -5334,26 +6260,39 @@ fn write_excel(path: &std::path::Path, students: &[Student], blank_essay: bool) 
             Ok(n) => ws.write_number(row, 0, n).map_err(|e| e.to_string())?,
             Err(_) => ws.write_string(row, 0, &s.stt).map_err(|e| e.to_string())?,
         };
-        ws.write_string(row, 1, &s.name).map_err(|e| e.to_string())?;
-        ws.write_string(row, 2, &s.class).map_err(|e| e.to_string())?;
+        ws.write_string(row, 1, &s.name)
+            .map_err(|e| e.to_string())?;
+        ws.write_string(row, 2, &s.class)
+            .map_err(|e| e.to_string())?;
         if let Some(sc) = &s.score {
-            ws.write_number(row, 3, sc.part1).map_err(|e| e.to_string())?;
-            ws.write_number(row, 4, sc.part2).map_err(|e| e.to_string())?;
-            ws.write_number(row, 5, sc.part3).map_err(|e| e.to_string())?;
+            ws.write_number(row, 3, sc.part1)
+                .map_err(|e| e.to_string())?;
+            ws.write_number(row, 4, sc.part2)
+                .map_err(|e| e.to_string())?;
+            ws.write_number(row, 5, sc.part3)
+                .map_err(|e| e.to_string())?;
             if blank_essay || s.essay_pending {
                 // Cột Điểm TL (G) để trống cho giáo viên điền tay / chưa chấm;
                 // Tổng (H) là công thức tự cộng khi điền.
-                ws.write_formula(row, 7,
-                    format!("=SUM(D{}:F{})+G{}", row + 1, row + 1, row + 1).as_str())
-                    .map_err(|e| e.to_string())?;
+                ws.write_formula(
+                    row,
+                    7,
+                    format!("=SUM(D{}:F{})+G{}", row + 1, row + 1, row + 1).as_str(),
+                )
+                .map_err(|e| e.to_string())?;
             } else {
-                ws.write_number(row, 6, sc.essay).map_err(|e| e.to_string())?;
-                ws.write_number(row, 7, sc.total).map_err(|e| e.to_string())?;
+                ws.write_number(row, 6, sc.essay)
+                    .map_err(|e| e.to_string())?;
+                ws.write_number(row, 7, sc.total)
+                    .map_err(|e| e.to_string())?;
             }
         } else if blank_essay {
-            ws.write_formula(row, 7,
-                format!("=SUM(D{}:F{})+G{}", row + 1, row + 1, row + 1).as_str())
-                .map_err(|e| e.to_string())?;
+            ws.write_formula(
+                row,
+                7,
+                format!("=SUM(D{}:F{})+G{}", row + 1, row + 1, row + 1).as_str(),
+            )
+            .map_err(|e| e.to_string())?;
         }
     }
     wb.save(path).map_err(|e| e.to_string())
@@ -5379,13 +6318,21 @@ impl eframe::App for ServerApp {
 
         // ---- Header trắng: tiêu đề + tab pill
         egui::TopBottomPanel::top("header")
-            .frame(egui::Frame::none().fill(CARD)
-                .stroke(egui::Stroke::new(1.0_f32, BORDER))
-                .inner_margin(egui::Margin::symmetric(20.0, 14.0)))
+            .frame(
+                egui::Frame::none()
+                    .fill(CARD)
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER))
+                    .inner_margin(egui::Margin::symmetric(20.0, 14.0)),
+            )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("Trắc nghiệm LAN").size(22.0).strong().color(TEXT));
+                        ui.label(
+                            egui::RichText::new("Trắc nghiệm LAN")
+                                .size(22.0)
+                                .strong()
+                                .color(TEXT),
+                        );
                         ui.label(egui::RichText::new("Máy Giáo viên").size(12.5).color(MUTED));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -5401,15 +6348,22 @@ impl eframe::App for ServerApp {
 
         if self.demo {
             egui::TopBottomPanel::top("demo_bar")
-                .frame(egui::Frame::none().fill(SOFT)
-                    .stroke(egui::Stroke::new(1.0_f32, BORDER))
-                    .inner_margin(egui::Margin::symmetric(16.0, 8.0)))
+                .frame(
+                    egui::Frame::none()
+                        .fill(SOFT)
+                        .stroke(egui::Stroke::new(1.0_f32, BORDER))
+                        .inner_margin(egui::Margin::symmetric(16.0, 8.0)),
+                )
                 .show(ctx, |ui| self.demo_bar_ui(ui));
         }
 
         if self.tab == Tab::Editor {
             egui::CentralPanel::default()
-                .frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin::same(16.0)))
+                .frame(
+                    egui::Frame::none()
+                        .fill(BG)
+                        .inner_margin(egui::Margin::same(16.0)),
+                )
                 .show(ctx, |ui| self.editor_ui(ui));
             self.bank_dialogs_ui(ctx);
             return;
@@ -5419,8 +6373,12 @@ impl eframe::App for ServerApp {
         egui::TopBottomPanel::bottom("log")
             .resizable(true)
             .default_height(150.0)
-            .frame(egui::Frame::none().fill(BG)
-                .inner_margin(egui::Margin { left: 16.0, right: 16.0, top: 0.0, bottom: 16.0 }))
+            .frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin {
+                left: 16.0,
+                right: 16.0,
+                top: 0.0,
+                bottom: 16.0,
+            }))
             .show(ctx, |ui| {
                 let w = ui.available_width();
                 let h = ui.available_height();
@@ -5432,8 +6390,11 @@ impl eframe::App for ServerApp {
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             if self.logs.is_empty() {
-                                ui.label(egui::RichText::new("Chưa có hoạt động nào.")
-                                    .size(12.5).color(MUTED));
+                                ui.label(
+                                    egui::RichText::new("Chưa có hoạt động nào.")
+                                        .size(12.5)
+                                        .color(MUTED),
+                                );
                             }
                             for line in &self.logs {
                                 ui.label(egui::RichText::new(line).size(12.5).color(MUTED));
@@ -5609,6 +6570,12 @@ impl eframe::App for ServerApp {
                                 ui.label(egui::RichText::new("phút làm bài")
                                     .size(12.5).color(MUTED));
                             });
+                            form_row(ui, "Ân hạn nộp (giây)", |ui| {
+                                ui.add_sized(egui::vec2(90.0, CONTROL_H),
+                                    egui::DragValue::new(&mut self.grace_secs).range(0..=600));
+                                ui.label(egui::RichText::new("giây sau hạn/thu bài, Server kiểm tra")
+                                    .size(12.5).color(MUTED));
+                            });
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 12.0;
                                 let btn_w = ((ui.available_width() - 36.0) / 4.0).floor();
@@ -5667,6 +6634,9 @@ impl eframe::App for ServerApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
+                                        if secondary_button_sized(ui, 130.0, "Mở lại bài").clicked() {
+                                            self.reopen_selected_student();
+                                        }
                                         if secondary_button_sized(ui, 130.0, "Xem bài").clicked() {
                                             let target = self.selected_student.clone()
                                                 .filter(|k| students.iter()
@@ -5824,7 +6794,8 @@ impl eframe::App for ServerApp {
 }
 
 fn main() -> eframe::Result<()> {
-    let win_size: [f32; 2] = std::env::var("TN_DEMO_SIZE").ok()
+    let win_size: [f32; 2] = std::env::var("TN_DEMO_SIZE")
+        .ok()
         .and_then(|v| {
             let (w, h) = v.split_once('x')?;
             Some([w.parse().ok()?, h.parse().ok()?])
@@ -5839,7 +6810,11 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "TN-Server",
         options,
-        Box::new(|cc| { install_vietnamese_font(&cc.egui_ctx); install_theme(&cc.egui_ctx); Ok(Box::new(ServerApp::new())) }),
+        Box::new(|cc| {
+            install_vietnamese_font(&cc.egui_ctx);
+            install_theme(&cc.egui_ctx);
+            Ok(Box::new(ServerApp::new()))
+        }),
     )
 }
 
@@ -5851,19 +6826,24 @@ fn install_vietnamese_font(ctx: &eframe::egui::Context) {
             "../../../assets/BeVietnamPro-Regular.ttf"
         )),
     );
-    for family in [eframe::egui::FontFamily::Proportional, eframe::egui::FontFamily::Monospace] {
-        fonts.families.entry(family).or_default().insert(0, "be-vietnam".to_owned());
+    for family in [
+        eframe::egui::FontFamily::Proportional,
+        eframe::egui::FontFamily::Monospace,
+    ] {
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .insert(0, "be-vietnam".to_owned());
     }
     ctx.set_fonts(fonts);
 }
 
-
 #[cfg(test)]
 mod lock_tests {
     use super::{
-        admission, archive_paths, archive_stamp_from_unix, essay_cell_label,
-        format_bytes, is_tmp_file_name, normalize_name, unique_archive_path,
-        EssayDetail,
+        admission, archive_paths, archive_stamp_from_unix, essay_cell_label, format_bytes,
+        is_tmp_file_name, normalize_name, unique_archive_path, EssayDetail,
     };
     use std::path::{Path, PathBuf};
     use tn_core::EssayKind;
@@ -5895,16 +6875,25 @@ mod lock_tests {
         // 2026-12-26 06:26 UTC = 13:26 giờ Việt Nam.
         assert_eq!(archive_stamp_from_unix(1_798_266_396), "20261226-1326");
         // Qua nửa đêm giờ Việt Nam: 2026-12-26 17:05 UTC = 27/12 00:05 VN.
-        assert_eq!(archive_stamp_from_unix(1_798_266_396 + 10 * 3600 + 39 * 60), "20261227-0005");
+        assert_eq!(
+            archive_stamp_from_unix(1_798_266_396 + 10 * 3600 + 39 * 60),
+            "20261227-0005"
+        );
         // Năm nhuận: 2024-02-29 03:00 UTC = 10:00 VN.
         assert_eq!(archive_stamp_from_unix(1_709_175_600), "20240229-1000");
     }
 
     #[test]
-    fn archive_paths_live_in_luu_tru_beside_exe() {
+    fn archive_paths_live_in_luu_tru_under_data_dir() {
         let (results, bai_nop) = archive_paths(Path::new("/tmp/tn"), "20261226-1326");
-        assert_eq!(results, PathBuf::from("/tmp/tn/luu-tru/results-20261226-1326.json"));
-        assert_eq!(bai_nop, PathBuf::from("/tmp/tn/luu-tru/bai-nop-20261226-1326"));
+        assert_eq!(
+            results,
+            PathBuf::from("/tmp/tn/luu-tru/results-20261226-1326.json")
+        );
+        assert_eq!(
+            bai_nop,
+            PathBuf::from("/tmp/tn/luu-tru/bai-nop-20261226-1326")
+        );
     }
 
     #[test]
@@ -5935,6 +6924,8 @@ mod lock_tests {
             file_name: None,
             file_path: None,
             file_error: None,
+            file_sha256: None,
+            file_size: None,
         }
     }
 
@@ -5943,11 +6934,43 @@ mod lock_tests {
         assert_eq!(essay_cell_label(&[]), "");
         assert_eq!(essay_cell_label(&[detail(None)]), "Chờ chấm");
         // Chấm một phần vẫn Chờ chấm.
-        assert_eq!(essay_cell_label(&[detail(None), detail(Some(0.75))]), "Chờ chấm");
+        assert_eq!(
+            essay_cell_label(&[detail(None), detail(Some(0.75))]),
+            "Chờ chấm"
+        );
         assert_eq!(
             essay_cell_label(&[detail(Some(1.0)), detail(Some(0.75))]),
             "1.75 · Đã chấm"
         );
+    }
+
+    #[test]
+    fn migration_copies_legacy_data_without_deleting_it() {
+        let base = std::env::temp_dir().join(format!("tn-migrate-test-{}", std::process::id()));
+        let legacy = base.join("legacy");
+        let dest = base.join("dest");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(legacy.join("bai-nop/1")).unwrap();
+        std::fs::write(legacy.join("results.json"), "[1]").unwrap();
+        std::fs::write(legacy.join("bai-nop/1/bai.docx"), b"PK").unwrap();
+        super::migrate_legacy_from(&legacy, &dest);
+        assert_eq!(
+            std::fs::read_to_string(dest.join("results.json")).unwrap(),
+            "[1]"
+        );
+        assert!(dest.join("bai-nop/1/bai.docx").is_file());
+        assert!(
+            legacy.join("results.json").is_file(),
+            "không xóa dữ liệu cũ"
+        );
+        // Chạy lại không ghi đè dữ liệu mới hơn ở đích.
+        std::fs::write(dest.join("results.json"), "[2]").unwrap();
+        super::migrate_legacy_from(&legacy, &dest);
+        assert_eq!(
+            std::fs::read_to_string(dest.join("results.json")).unwrap(),
+            "[2]"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

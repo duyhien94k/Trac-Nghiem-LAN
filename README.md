@@ -7,9 +7,22 @@ Viết lại từ bản VB.NET, thiết kế lại an toàn, cài đồng loạt
 - Đáp án không bao giờ xuống máy học sinh; Server parse đề, xáo trộn riêng
   từng máy, chỉ gửi câu hỏi và tự chấm lại.
 - Mã phòng là khóa bí mật dùng chung, không truyền dạng rõ: tìm máy chủ
-  bằng HMAC proof, mọi frame TCP có HMAC + counter chống replay,
-  khóa phiên riêng từng học sinh.
-- Không truyền file theo tên từ mạng -> hết path traversal.
+  bằng HMAC proof, mọi frame TCP mã hóa ChaCha20-Poly1305 (giao thức v2,
+  cài đồng loạt Server/Client mới) + counter chống replay, khóa phiên
+  riêng từng học sinh. Ngân hàng đề .docx cũ vẫn đọc nguyên cú pháp cũ.
+- Không truyền file theo tên từ mạng -> hết path traversal. File nộp
+  được kiểm tra đuôi + cấu trúc Office, tên trên đĩa do Server sinh,
+  không ghi đè, có SHA-256.
+- Nộp một lần rồi khóa; Server kiểm tra hạn nộp + ân hạn cấu hình được
+  (mặc định 60 giây), chống gửi trùng/đáp án trùng; giáo viên mở lại
+  được từng học sinh và hệ thống ghi nhật ký kiểm toán.
+- Code Python/C++ của học sinh chỉ chạy trong sandbox bubblewrap trên
+  Linux (không mạng, hệ thống chỉ đọc, giới hạn tài nguyên). Không có
+  sandbox thì không chạy tự động, giáo viên tự xem và cho điểm.
+- Dữ liệu Server ở thư mục dữ liệu người dùng
+  (Linux `~/.local/share/TracnghiemLAN/Server`,
+  Windows `%APPDATA%\TracnghiemLAN\Server`); dữ liệu cũ cạnh exe
+  được migration tự động, không xóa bản cũ.
 - ACK/trạng thái online thật, báo danh lại không bị chặn trùng STT,
   autosave bài làm khôi phục sau crash, thu bài thủ công hoạt động,
   bảng điểm lưu bền, xuất Excel ô số.
@@ -24,7 +37,9 @@ Viết lại từ bản VB.NET, thiết kế lại an toàn, cài đồng loạt
 
 ## Build
 ```sh
-cargo test -p tn-core
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 cargo build --release
 # Windows: rustup target add x86_64-pc-windows-gnu (cần mingw-w64)
 cargo build --release --target x86_64-pc-windows-gnu
@@ -40,9 +55,12 @@ Be Vietnam Pro (`assets/BeVietnamPro-Regular.ttf`) được đóng gói và nạ
 `egui::FontDefinitions` trong cả TN-Server và TN-Client; giao diện không dùng
 emoji làm icon.
 
-## Đa nền tảng (Windows + Linux)
-- `tn-core` hoàn toàn không phụ thuộc hệ điều hành: parser đề, chấm điểm,
-  giao thức, HMAC chạy như nhau trên Windows/Linux/macOS.
+## Đa nền tảng (Linux-first, Windows tương thích chuyển tiếp)
+- Định hướng lâu dài là Linux vì chuyển dịch sang mã nguồn mở; Windows
+  vẫn build/chạy được trong giai đoạn chuyển tiếp. Chấm code tự động
+  cần Linux + bubblewrap.
+- `tn-core` parser đề, chấm điểm, giao thức chạy như nhau trên
+  Windows/Linux; riêng sandbox chạy code là phần phụ thuộc Linux.
 - Giao diện egui/eframe chạy cả Windows và Linux từ cùng một mã nguồn;
   thư mục dữ liệu tự chọn theo hệ (%APPDATA% trên Windows,
   ~/.local/share trên Linux). Không registry, không hook bàn phím.
@@ -62,9 +80,12 @@ emoji làm icon.
 - Tự luận theo loại giáo viên chọn: Viết trình bày (trình soạn kiểu diễn
   đàn), Python/C++/HTML (trình soạn kiểu Notepad++, số dòng, tô màu cú pháp),
   Word/Excel/PowerPoint (học sinh tải file lên, tối đa 20 MB).
-- Bộ test Python/C++ chạy bài và **chỉ báo lỗi ở đâu** (test qua/rớt, mong
-  đợi so với thực tế); điểm gợi ý theo tỉ lệ test chỉ tham khảo, giáo viên
-  tự cho điểm rồi lưu mới tính vào tổng, chưa chấm hiện "Chờ chấm".
+- Bộ test Python/C++ chạy bài trong sandbox và **chỉ báo lỗi ở đâu**
+  (test qua/rớt, mong đợi so với thực tế); điểm gợi ý theo tỉ lệ test
+  chỉ tham khảo, giáo viên tự cho điểm rồi lưu mới tính vào tổng,
+  chưa chấm hiện "Chờ chấm".
+- Xem đáp án bằng mật khẩu `[MẬT KHẨU]` chỉ sau khi giáo viên kết thúc
+  buổi thi; khóa màn hình thi là tùy chọn tương lai, mặc định tắt.
 - Chế độ demo `TN_DEMO=1`: Server hiện 30 học sinh + 4 đề Tin học mẫu,
   Client mở thẳng màn hình làm bài mẫu; không kết nối/gửi bài/autosave.
 

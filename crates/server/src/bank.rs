@@ -122,8 +122,7 @@ pub fn build_bank_root(raw: RawEntry) -> BankNode {
 /// có phải mở bảng chọn lớn thay vì sổ submenu không: sâu tới cấp tối đa
 /// hoặc có quá nhiều mục con. File không bao giờ cần bảng chọn.
 pub fn needs_picker(node: &BankNode, depth: usize) -> bool {
-    node.is_dir()
-        && (depth >= MAX_MENU_DEPTH || node.children().len() > MAX_MENU_ITEMS)
+    node.is_dir() && (depth >= MAX_MENU_DEPTH || node.children().len() > MAX_MENU_ITEMS)
 }
 
 /// Lọc cây theo tên (không phân biệt hoa thường) cho ô tìm trong bảng chọn:
@@ -225,8 +224,7 @@ pub fn merge_bank_dir_config(existing: Option<&str>, dir: &Path) -> Result<Strin
             Ok(serde_json::Value::Object(map)) => map,
             Ok(_) => {
                 return Err(
-                    "config.json không phải object JSON, không ghi đè để tránh mất dữ liệu."
-                        .into(),
+                    "config.json không phải object JSON, không ghi đè để tránh mất dữ liệu.".into(),
                 )
             }
             Err(e) => {
@@ -264,10 +262,9 @@ pub fn bank_file_name(input: &str) -> Result<String, String> {
     if stem.starts_with("~$") {
         return Err("Tên đề không được bắt đầu bằng ~$ (Word dùng cho file tạm).".into());
     }
-    if let Some(c) = stem
-        .chars()
-        .find(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
-    {
+    if let Some(c) = stem.chars().find(|c| {
+        c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+    }) {
         return Err(format!("Tên đề không được chứa ký tự '{c}'."));
     }
     Ok(format!("{stem}.docx"))
@@ -318,10 +315,7 @@ mod tests {
 
     #[test]
     fn word_temp_files_are_skipped() {
-        let root = build_bank_root(dir(
-            "NganHang",
-            vec![file("~$De1.docx"), file("De1.docx")],
-        ));
+        let root = build_bank_root(dir("NganHang", vec![file("~$De1.docx"), file("De1.docx")]));
         assert_eq!(names(&root), ["De1.docx"]);
         assert!(!is_bank_docx("~$De1.docx"));
     }
@@ -332,11 +326,11 @@ mod tests {
             "NganHang",
             vec![
                 dir("Trong", vec![]),
-                dir("ChiCoTxt", vec![file("a.txt"), dir("Con", vec![file("b.txt")])]),
                 dir(
-                    "CoDe",
-                    vec![dir("TrongCon", vec![]), file("De.docx")],
+                    "ChiCoTxt",
+                    vec![file("a.txt"), dir("Con", vec![file("b.txt")])],
                 ),
+                dir("CoDe", vec![dir("TrongCon", vec![]), file("De.docx")]),
             ],
         ));
         assert_eq!(names(&root), ["CoDe"]);
@@ -375,10 +369,7 @@ mod tests {
                     "Cap2",
                     vec![dir(
                         "Cap3",
-                        vec![dir(
-                            "Cap4",
-                            vec![dir("Cap5", vec![file("DeSau.docx")])],
-                        )],
+                        vec![dir("Cap4", vec![dir("Cap5", vec![file("DeSau.docx")])])],
                     )],
                 )],
             )],
@@ -426,10 +417,7 @@ mod tests {
         let root = build_bank_root(dir(
             "NganHang",
             vec![
-                dir(
-                    "TinHoc10",
-                    vec![file("DePython.docx"), file("DeHTML.docx")],
-                ),
+                dir("TinHoc10", vec![file("DePython.docx"), file("DeHTML.docx")]),
                 dir("TinHoc11", vec![file("DeExcel.docx")]),
             ],
         ));
@@ -452,7 +440,10 @@ mod tests {
             Path::new("/moi/NganHang"),
         )
         .unwrap();
-        assert_eq!(bank_dir_from_config(&merged), Some(PathBuf::from("/moi/NganHang")));
+        assert_eq!(
+            bank_dir_from_config(&merged),
+            Some(PathBuf::from("/moi/NganHang"))
+        );
         assert!(merged.contains("\"theme\": \"sang\""));
         // Chưa có file: tạo mới; file hỏng/không phải object: không ghi đè.
         let created = merge_bank_dir_config(None, Path::new("/a")).unwrap();

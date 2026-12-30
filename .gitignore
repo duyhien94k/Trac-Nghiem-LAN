@@ -6,3 +6,8 @@ bai-nop/
 luu-tru/
 de-nhap.json
 autosave.json
+/.cargo/config.toml
+/zig-cc.cmd
+/x86_64-w64-mingw32-dlltool
+/winlibs/*.a
+audit.log
